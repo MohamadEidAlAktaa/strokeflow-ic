@@ -21,7 +21,7 @@ from handwriting.eval.suite import (
 from handwriting.eval.writer_id import OnlineWriterEncoder
 
 
-def train_epoch(samples, writer_ids, htr, writer, optimizer, args, rng):
+def train_epoch(samples, writer_ids, htr, writer, optimizer, args, rng, epoch=1, target_margin=0.2):
     htr.train()
     writer.train()
     # Length-bucketed batches avoid padding every batch to outlier 1500-step sequences.
@@ -33,7 +33,13 @@ def train_epoch(samples, writer_ids, htr, writer, optimizer, args, rng):
     rng.shuffle(batches)
     losses = []
     parameters = [*htr.parameters(), *writer.parameters()]
-    for batch in batches:
+    for step_idx, batch in enumerate(batches):
+        # Warm up angular margin from 0 -> target_margin across epoch 1 to prevent hypersphere collapse.
+        if epoch == 1:
+            frac = max(0.0, (step_idx / max(1, len(batches)) - 0.35) / 0.65)
+            writer.margin = target_margin * min(1.0, frac)
+        else:
+            writer.margin = target_margin
         x, lengths = r1_batch(batch, args.device)
         labels = torch.tensor([writer_ids[s.writer_id] for s in batch], device=args.device)
         moments = torch.tensor(
@@ -47,7 +53,8 @@ def train_epoch(samples, writer_ids, htr, writer, optimizer, args, rng):
         recognition = ctc_loss(log_probs, targets, sizes, target_lengths)
         _, logits, estimates = writer(x, lengths, labels)
         identification = F.cross_entropy(logits, labels)
-        auxiliary = F.smooth_l1_loss(estimates, moments)
+        moment_scale = moments.new_tensor([15.0, 1.0, 1.0])
+        auxiliary = F.smooth_l1_loss(estimates / moment_scale, moments / moment_scale)
         loss = recognition + identification + 0.1 * auxiliary
         if not torch.isfinite(loss):
             raise ValueError(f"nonfinite loss on {[(s.writer_id, s.sample_id) for s in batch]}")
@@ -121,6 +128,7 @@ def main():
     parser.add_argument(
         "--max-targets-per-writer", type=int, help="limit val/test queries for smoke runs"
     )
+    parser.add_argument("--init-htr", type=Path, help="optional HTR checkpoint to warm-start")
     args = parser.parse_args()
     if any(
         v is not None and v <= 0
@@ -141,14 +149,19 @@ def main():
     train = [s for s in lookup.values() if s.writer_id in writer_ids]
     vocab = CharVocab(train)
     htr = OnlineCTCHTR(vocab).to(args.device)
+    if args.init_htr is not None:
+        ckpt = torch.load(args.init_htr, map_location="cpu", weights_only=True)
+        htr.load_state_dict(ckpt["state_dict"])
     writer = OnlineWriterEncoder(len(writer_ids)).to(args.device)
     optimizer = torch.optim.AdamW([*htr.parameters(), *writer.parameters()], lr=args.lr)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.epochs))
     args.output_dir.mkdir(parents=True, exist_ok=True)
     config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
     run = dict(config=config, split_hash=splits["split_hash"])
     history = []
     for epoch in range(1, args.epochs + 1):
-        losses = train_epoch(train, writer_ids, htr, writer, optimizer, args, rng)
+        losses = train_epoch(train, writer_ids, htr, writer, optimizer, args, rng, epoch=epoch)
+        scheduler.step()
         val = score(htr, writer, lookup, manifests["val"], splits["val"], args)
         history.append(dict(epoch=epoch, losses=losses, val=val))
         print(json.dumps(history[-1], allow_nan=False), flush=True)

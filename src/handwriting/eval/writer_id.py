@@ -27,6 +27,7 @@ class OnlineWriterEncoder(nn.Module):
         )
         self.norms = nn.ModuleList(nn.LayerNorm(c) for c in (192, 256, 320, 384))
         self.attention = nn.Sequential(nn.Conv1d(384, 96, 1), nn.Tanh(), nn.Conv1d(96, 1, 1))
+        self.pool_norm = nn.LayerNorm(768)
         self.project = nn.Linear(768, 128)
         self.classifier = nn.Linear(128, num_writers, bias=False)
         self.moments = nn.Linear(128, 3)
@@ -56,12 +57,12 @@ class OnlineWriterEncoder(nn.Module):
         weights = self.attention(x).masked_fill(mask, -torch.inf).softmax(-1)
         mean = (x * weights).sum(-1)
         std = (((x - mean.unsqueeze(-1)).square() * weights).sum(-1) + 1e-6).sqrt()
-        style = self.project(torch.cat([mean, std], dim=1))
+        style = self.project(self.pool_norm(torch.cat([mean, std], dim=1)))
         embedding = F.normalize(style, dim=1)
         logits = F.linear(embedding, F.normalize(self.classifier.weight, dim=1))
         if labels is not None:
             logits = logits - self.margin * F.one_hot(labels, logits.size(1)).to(logits)
-        return embedding, self.scale * logits, self.moments(style)
+        return embedding, self.scale * logits, self.moments(embedding)
 
 
 def _tensor(x):
