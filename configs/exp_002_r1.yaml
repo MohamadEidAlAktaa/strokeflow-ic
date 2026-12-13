@@ -1,2 +1,6 @@
 extends: exp_002.yaml
 exp_id: exp_002_r1
+batch_size: 32
+micro_batch_size: 4
+budget_minutes: 15
+lr: 0.0005

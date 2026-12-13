@@ -6,6 +6,7 @@ import random
 import re
 import subprocess
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 from time import perf_counter
@@ -174,7 +175,7 @@ class TrainingPairs:
 
 def train(model, pairs, cfg):
     model.train()
-    optimizer = torch.optim.AdamW(model.parameters(), lr=cfg["lr"])
+    optimizer = torch.optim.AdamW(model.parameters(), lr=cfg["lr"], weight_decay=0.01)
     size = cfg["batch_size"]
     micro = cfg.get("micro_batch_size", size)
     limit = cfg.get("max_steps")
@@ -183,48 +184,65 @@ def train(model, pairs, cfg):
     pre_steps = cfg["pretrain_synthetic_steps"]
     if limit and pre_steps:
         pre_steps = min(pre_steps, limit // 2)
+    use_bf16 = cfg["device"] == "mps" and cfg.get("amp_bf16", True) and cfg["model"] == "strokeflow_ic"
     started = perf_counter()
     step = 0
-    for synthetic in (True, False):
-        if synthetic and not pre_steps:
-            continue
-        minutes = pre_minutes if synthetic else (total_minutes or 0) - pre_minutes
-        steps = pre_steps if synthetic else (limit - step if limit else None)
-        phase = "synthetic" if synthetic else "brush"
-        start = perf_counter()
-        i = 0
-        while steps is None or i < steps:
-            elapsed = perf_counter() - start
-            if i and minutes and elapsed >= 60 * minutes:
-                break
-            progress = max(i / steps if steps else 0, elapsed / (60 * minutes) if minutes else 0)
-            optimizer.zero_grad(set_to_none=True)
-            logs = defaultdict(float)
-            for offset in range(0, size, micro):
-                n = min(micro, size - offset)
-                batch = model.prepare_batch([pairs.draw(synthetic, progress) for _ in range(n)])
-                terms = model.loss(batch)
-                (terms["loss"] * (n / size)).backward()
-                for key, value in terms.items():
-                    logs[key] += value.detach() * (n / size)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
-            optimizer.step()
-            step += 1
-            i += 1
-            if i == 1 or i % cfg["log_every"] == 0 or i == steps:
-                values = {k: float(v) for k, v in logs.items()}
-                print(
-                    json.dumps(
-                        dict(
-                            phase=phase,
-                            step=step,
-                            iterations_per_sec=i / (perf_counter() - start),
-                            **values,
-                        ),
-                        allow_nan=False,
-                    ),
-                    flush=True,
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        for synthetic in (True, False):
+            if synthetic and not pre_steps:
+                continue
+            minutes = pre_minutes if synthetic else (total_minutes or 0) - pre_minutes
+            steps = pre_steps if synthetic else (limit - step if limit else None)
+            phase = "synthetic" if synthetic else "brush"
+            start = perf_counter()
+            i = 0
+            while steps is None or i < steps:
+                elapsed = perf_counter() - start
+                if i and minutes and elapsed >= 60 * minutes:
+                    break
+                progress = max(
+                    i / steps if steps else 0, elapsed / (60 * minutes) if minutes else 0
                 )
+                optimizer.zero_grad(set_to_none=True)
+                logs = defaultdict(float)
+                micro_groups = [
+                    [pairs.draw(synthetic, progress) for _ in range(min(micro, size - off))]
+                    for off in range(0, size, micro)
+                ]
+                next_fut = pool.submit(model.prepare_batch, micro_groups[0])
+                for idx, group in enumerate(micro_groups):
+                    batch = next_fut.result()
+                    if idx + 1 < len(micro_groups):
+                        next_fut = pool.submit(model.prepare_batch, micro_groups[idx + 1])
+                    n = len(group)
+                    ac = (
+                        torch.autocast("mps", dtype=torch.bfloat16)
+                        if use_bf16
+                        else nullcontext()
+                    )
+                    with ac:
+                        terms = model.loss(batch)
+                    (terms["loss"] * (n / size)).backward()
+                    for key, value in terms.items():
+                        logs[key] += value.detach() * (n / size)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+                optimizer.step()
+                step += 1
+                i += 1
+                if i == 1 or i % cfg["log_every"] == 0 or i == steps:
+                    values = {k: float(v) for k, v in logs.items()}
+                    print(
+                        json.dumps(
+                            dict(
+                                phase=phase,
+                                step=step,
+                                iterations_per_sec=i / (perf_counter() - start),
+                                **values,
+                            ),
+                            allow_nan=False,
+                        ),
+                        flush=True,
+                    )
     if cfg["device"] == "mps":
         torch.mps.synchronize()
     return step, perf_counter() - started
