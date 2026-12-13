@@ -55,6 +55,12 @@ def train_epoch(samples, writer_ids, htr, writer, optimizer, args, rng):
         torch.nn.utils.clip_grad_norm_(parameters, 5, error_if_nonfinite=True)
         optimizer.step()
         losses.append([float(v.detach()) for v in (recognition, identification, auxiliary)])
+        if len(losses) % 100 == 0:
+            avg = np.mean(losses[-100:], axis=0)
+            print(
+                f"  step {len(losses)}/{len(batches)} ctc={avg[0]:.3f} wid={avg[1]:.3f} mom={avg[2]:.3f}",
+                flush=True,
+            )
         if len(losses) == args.max_train_steps:
             break
     return dict(zip(("ctc", "writer", "moment"), np.mean(losses, axis=0).tolist()))
