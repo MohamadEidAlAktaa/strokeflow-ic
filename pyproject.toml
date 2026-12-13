@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "handwriting"
+version = "0.1.0"
+description = "Writer-disjoint handwriting data and stroke representations"
+requires-python = ">=3.10"
+dependencies = [
+    "torch", "numpy", "scipy", "einops", "scikit-learn", "pymupdf",
+    "pillow", "matplotlib", "pyyaml", "svgwrite", "pytest",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100
