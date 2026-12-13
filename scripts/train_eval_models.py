@@ -24,11 +24,16 @@ from handwriting.eval.writer_id import OnlineWriterEncoder
 def train_epoch(samples, writer_ids, htr, writer, optimizer, args, rng):
     htr.train()
     writer.train()
-    rng.shuffle(samples)
+    # Length-bucketed batches avoid padding every batch to outlier 1500-step sequences.
+    ordered = sorted(samples, key=lambda s: len(s.points) + rng.uniform(-80.0, 80.0))
+    batches = [
+        ordered[start : start + args.batch_size]
+        for start in range(0, len(ordered), args.batch_size)
+    ]
+    rng.shuffle(batches)
     losses = []
     parameters = [*htr.parameters(), *writer.parameters()]
-    for start in range(0, len(samples), args.batch_size):
-        batch = samples[start : start + args.batch_size]
+    for batch in batches:
         x, lengths = r1_batch(batch, args.device)
         labels = torch.tensor([writer_ids[s.writer_id] for s in batch], device=args.device)
         moments = torch.tensor(

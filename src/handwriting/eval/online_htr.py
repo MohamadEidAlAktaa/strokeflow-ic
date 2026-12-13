@@ -1,10 +1,11 @@
 """Batch-first R1 recognizer, Unicode edit metrics and log-space CTC alignment."""
 
+import math
+
 import numpy as np
 import torch
 from torch import nn
 from torch.nn import functional as F
-from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
 
 
 class CharVocab:
@@ -39,6 +40,50 @@ def decode_greedy(log_probs, vocab, lengths=None):
     ]
 
 
+def _sinusoidal_pe(length: int, dim: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    pos = torch.arange(length, device=device, dtype=torch.float32)[:, None]
+    half = dim // 2
+    freq = torch.exp(torch.arange(half, device=device, dtype=torch.float32) * (-math.log(10000.0) / half))
+    angles = pos * freq[None, :]
+    return torch.cat([angles.sin(), angles.cos()], dim=-1).to(dtype)
+
+
+class _HTRBlock(nn.Module):
+    """Padding-invariant Conv + Multi-Head Attention block (MPS-native, no RNN kernels)."""
+
+    def __init__(self, dim: int = 192, heads: int = 4, mlp_dim: int = 512):
+        super().__init__()
+        self.heads = heads
+        self.norm1 = nn.LayerNorm(dim)
+        self.qkv = nn.Linear(dim, dim * 3)
+        self.proj = nn.Linear(dim, dim)
+        self.norm_c = nn.LayerNorm(dim)
+        self.dwconv = nn.Conv1d(dim, dim, 7, padding=3, groups=dim)
+        self.pwconv = nn.Conv1d(dim, dim, 1)
+        self.norm2 = nn.LayerNorm(dim)
+        self.ffn = nn.Sequential(nn.Linear(dim, mlp_dim), nn.GELU(), nn.Linear(mlp_dim, dim))
+
+    def forward(self, x: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+        # valid: (B, T) bool
+        bsz, seq, dim = x.shape
+        h = self.norm1(x)
+        q, k, v = self.qkv(h).chunk(3, dim=-1)
+        hd = dim // self.heads
+        q = q.view(bsz, seq, self.heads, hd).transpose(1, 2)
+        k = k.view(bsz, seq, self.heads, hd).transpose(1, 2)
+        v = v.view(bsz, seq, self.heads, hd).transpose(1, 2)
+        # Allow padded queries to attend to valid keys (output gets zeroed after).
+        attn_mask = valid[:, None, None, :].expand(bsz, 1, seq, seq)
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+        out = out.transpose(1, 2).contiguous().view(bsz, seq, dim)
+        x = (x + self.proj(out)) * valid[:, :, None]
+        c = (self.norm_c(x) * valid[:, :, None]).transpose(1, 2)
+        c = self.pwconv(F.gelu(self.dwconv(c))).transpose(1, 2)
+        x = (x + c) * valid[:, :, None]
+        x = (x + self.ffn(self.norm2(x))) * valid[:, :, None]
+        return x
+
+
 class OnlineCTCHTR(nn.Module):
     """Return (B,T',V) log probabilities and CPU output lengths, T'=ceil(T/2)."""
 
@@ -52,8 +97,9 @@ class OnlineCTCHTR(nn.Module):
                 nn.Conv1d(160, 192, 3, padding=1),
             ]
         )
-        self.gru = nn.GRU(192, 192, 2, batch_first=True, bidirectional=True)
-        self.classifier = nn.Linear(384, len(vocab))
+        self.blocks = nn.ModuleList([_HTRBlock(192, heads=4, mlp_dim=512) for _ in range(4)])
+        self.norm = nn.LayerNorm(192)
+        self.classifier = nn.Linear(192, len(vocab))
 
     def forward(self, x, lengths=None):
         if lengths is None:
@@ -68,11 +114,14 @@ class OnlineCTCHTR(nn.Module):
             )
             x = F.gelu(conv(x.masked_fill(mask[:, None], 0)))
             lengths = (lengths + conv.stride[0] - 1) // conv.stride[0]
-        packed = pack_padded_sequence(
-            x.transpose(1, 2), lengths, batch_first=True, enforce_sorted=False
-        )
-        hidden, _ = self.gru(packed)
-        features, _ = pad_packed_sequence(hidden, batch_first=True, total_length=x.size(-1))
+        h = x.transpose(1, 2)
+        valid = torch.arange(h.size(1), device=h.device)[None, :] < lengths.to(h.device)[:, None]
+        h = (h + _sinusoidal_pe(h.size(1), h.size(2), h.device, h.dtype)[None, :, :]) * valid[
+            :, :, None
+        ]
+        for block in self.blocks:
+            h = block(h, valid)
+        features = self.norm(h)
         return self.classifier(features).log_softmax(-1), lengths
 
     def decode_greedy(self, log_probs, lengths=None):
