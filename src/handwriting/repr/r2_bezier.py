@@ -81,7 +81,7 @@ def _fit(xy, arc, start, end, eps):
 def _stroke_tokens(xy, cursor, eps, corner_angle):
     jump = xy[0] - cursor
     if len(xy) == 1:
-        yield (*jump, 0.0, 0.0, 0.0, 1)
+        yield (*jump, 0.0, 0.0, 0.0, 1), 0, 0
         return
     diff = np.diff(xy, axis=0)
     lengths = np.linalg.norm(diff, axis=1)
@@ -94,7 +94,7 @@ def _stroke_tokens(xy, cursor, eps, corner_angle):
     tangents = np.vstack([direction[0], mid, direction[-1]])
     tangents /= np.linalg.norm(tangents, axis=1, keepdims=True)
     angles = np.arctan2(tangents[:, 1], tangents[:, 0])
-    yield (*jump, 0.0, 0.0, angles[0], 1)
+    yield (*jump, 0.0, 0.0, angles[0], 1), 0, 0
     dots = (direction[:-1] * direction[1:]).sum(axis=1)
     corners = np.flatnonzero(dots <= np.cos(np.deg2rad(corner_angle))) + 1
     boundaries = np.r_[0, corners, len(xy) - 1]
@@ -105,24 +105,71 @@ def _stroke_tokens(xy, cursor, eps, corner_angle):
         span = slice(i, j + 1)
         a, b, split = _fit(xy[span], arc[span], tangents[i], tangents[j], eps)
         if split is None:
-            yield (*(xy[j] - xy[i]), a, b, angles[j], 0)
+            yield (*(xy[j] - xy[i]), a, b, angles[j], 0), i, j
         else:
             stack.extend([(i + split, j), (i, i + split)])
 
 
 def encode_r2(sample, eps=0.02, corner_angle=50):
     """Encode geometry as [dx3, dy3, alpha, beta, theta_out (radians), move]."""
+    return _encode(sample, eps, corner_angle, None)[0]
+
+
+def encode_r2_with_chars(sample, eps=0.02, corner_angle=50):
+    """Return tokens and source text indices, including -1 for unaligned spans."""
+    return _encode(sample, eps, corner_angle, getattr(sample, "char_ids", None))
+
+
+def _encode(sample, eps, corner_angle, ids):
     if not np.isfinite(eps) or eps <= 0 or not 0 < corner_angle <= 180:
         raise ValueError("invalid fitting tolerance or corner angle")
     points = geometry(sample)
-    tokens = []
+    tokens, labels = [], []
     cursor = np.zeros(2)
     for span in stroke_slices(points[:, 2]):
         xy = points[span, :2]
-        xy = xy[np.r_[True, np.any(np.diff(xy, axis=0) != 0, axis=1)]]
-        tokens.extend(_stroke_tokens(xy, cursor, eps, corner_angle))
+        keep = np.flatnonzero(np.r_[True, np.any(np.diff(xy, axis=0) != 0, axis=1)])
+        for token, i, j in _stroke_tokens(xy[keep], cursor, eps, corner_angle):
+            tokens.append(token)
+            if ids is None:
+                labels.append(-1)
+            elif i == j:
+                labels.append(ids[span.start])
+            else:
+                # Vote in the original span, including repeated points.
+                stop = len(xy) if j == len(keep) - 1 else keep[j] + 1
+                votes = ids[span][keep[i] : stop]
+                counts = np.bincount(votes + 1)
+                winner = counts.argmax()
+                labels.append(
+                    winner - 1 if counts[winner] * 2 > len(votes) else votes[(len(votes) - 1) // 2]
+                )
         cursor = xy[-1]
-    return np.asarray(tokens, dtype=np.float32).reshape(-1, 6)
+    return np.asarray(tokens, dtype=np.float32).reshape(-1, 6), np.asarray(labels, dtype=np.int32)
+
+
+def _matrix(values, width):
+    values = np.asarray(values, dtype=np.float32)
+    if values.ndim != 2 or values.shape[1] != width or not np.isfinite(values).all():
+        raise ValueError(f"expected finite (T, {width}) tokens")
+    return values
+
+
+def r2_to_continuous(tokens):
+    """Use a unit vector to interpolate directions across the angle branch cut."""
+    x = _matrix(tokens, 6)
+    return np.column_stack((x[:, :4], np.cos(x[:, 4]), np.sin(x[:, 4]), x[:, 5]))
+
+
+def continuous_to_r2(arr, move_thresh=0.5):
+    """Project flow samples back onto the decoder's domain, using angle 0 at (0,0)."""
+    x = _matrix(arr, 7)
+    angle = np.arctan2(x[:, 5], x[:, 4])
+    angle[(x[:, 4:6] == 0).all(1)] = 0
+    moves = x[:, 6] > move_thresh
+    if len(moves):
+        moves[0] = True
+    return np.column_stack((x[:, :2], x[:, 2:4].clip(min=0), angle, moves))
 
 
 def decode_r2(tokens, samples_per_seg=8):

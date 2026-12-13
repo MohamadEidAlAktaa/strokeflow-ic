@@ -1,0 +1,5 @@
+extends: exp_002.yaml
+exp_id: exp_008
+budget_minutes: 30
+sweep_k: [1, 3, 5, 10, 25]
+tta_steps: 50

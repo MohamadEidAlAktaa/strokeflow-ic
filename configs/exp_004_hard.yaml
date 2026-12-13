@@ -1,0 +1,4 @@
+extends: exp_004.yaml
+exp_id: exp_004_hard
+model_args:
+  alignment: hard

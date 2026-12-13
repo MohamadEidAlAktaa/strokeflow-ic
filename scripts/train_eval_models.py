@@ -9,8 +9,7 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from handwriting.data.brush import load_processed_dataset
-from handwriting.data.splits import build_kshot_eval_manifest, compute_split_hash
+from handwriting.data.brush import load_frozen_dataset
 from handwriting.eval.online_htr import CharVocab, OnlineCTCHTR, ctc_loss
 from handwriting.eval.suite import (
     legibility_metrics,
@@ -20,31 +19,6 @@ from handwriting.eval.suite import (
     predict_batchwise,
 )
 from handwriting.eval.writer_id import OnlineWriterEncoder
-
-
-def _load(directory):
-    splits = json.loads((directory / "splits.json").read_text(encoding="utf-8"))
-    if compute_split_hash(splits) != splits["split_hash"]:
-        raise ValueError("split hash mismatch")
-    frozen = Path(__file__).resolve().parents[1] / "experiments/brush_split_hash.json"
-    if directory.resolve() == frozen.parents[1] / "data/processed/brush":
-        expected = json.loads(frozen.read_text(encoding="utf-8"))
-        if any(splits[key] != value for key, value in expected.items()):
-            raise ValueError("BRUSH partition differs from committed split")
-    writers = splits["train"] + splits["val"] + splits["test"]
-    if len(set(writers)) != len(writers):
-        raise ValueError("overlapping writer partitions")
-    samples = load_processed_dataset(directory)
-    lookup = {(s.writer_id, s.sample_id): s for s in samples}
-    if len(lookup) != len(samples) or set(writers) != {s.writer_id for s in samples}:
-        raise ValueError("processed dataset does not match frozen writers")
-    path = directory / "val_kshot_manifest.json"
-    val = (
-        json.loads(path.read_text(encoding="utf-8"))
-        if path.exists()
-        else build_kshot_eval_manifest(samples, splits["val"])
-    )
-    return splits, lookup, {"val": val, "test": splits["manifest"]}
 
 
 def train_epoch(samples, writer_ids, htr, writer, optimizer, args, rng):
@@ -151,7 +125,7 @@ def main():
         parser.error("training settings and limits must be positive")
     rng = random.Random(args.seed)
     torch.manual_seed(args.seed)
-    splits, lookup, manifests = _load(args.data_dir)
+    splits, lookup, manifests = load_frozen_dataset(args.data_dir)
     writer_ids = {w: i for i, w in enumerate(splits["train"])}
     train = [s for s in lookup.values() if s.writer_id in writer_ids]
     vocab = CharVocab(train)

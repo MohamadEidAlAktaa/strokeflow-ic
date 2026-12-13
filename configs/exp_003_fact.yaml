@@ -1,0 +1,4 @@
+extends: exp_003.yaml
+exp_id: exp_003_fact
+model_args:
+  pen_mode: factorized

@@ -123,3 +123,54 @@ on repeated identical text and returns zero if real variance is unavailable.
 Verification EER requires at least two gallery writers. Use `save_audit_grid`
 in `handwriting.eval.renderer` for comparisons and `append_ledger_row` in
 `handwriting.eval.suite` to record a completed experiment.
+
+## Run a generation experiment
+
+From the repository root, with the frozen dataset and matching online
+evaluator checkpoints available, run one YAML configuration per arm.
+
+```sh
+.venv/bin/python scripts/run_experiment.py --config configs/exp_002_r2.yaml
+.venv/bin/python scripts/run_experiment.py --config configs/exp_003_fact.yaml \
+  --device cpu --max-steps 2 --eval-k 1 --max-eval-writers 2 \
+  --max-targets-per-writer 1 --no-ledger --exp-id pen_smoke
+```
+
+Validation is the default. Use `--split test` for the frozen test manifest.
+For isolated fixtures, `--data-dir` and `--eval-dir` point to a processed
+dataset and matching evaluator checkpoints. The runner checks the split
+hash, writer partitions and evaluator metadata before training.
+
+| Config | Named arms (suffixes) | Training minutes per arm |
+| --- | --- | --- |
+| exp_001 | MDN on R1 | 10 |
+| exp_002 | _r1, _r2 | 25 |
+| exp_003 | _deq, _fact | 15 |
+| exp_004 | _soft, _hard, _none | 20 |
+| exp_005 | _on, _off (character dropout) | 20 |
+| exp_006 | _brush, _synth (15 min synthetic + 15 min BRUSH) | 30 |
+| exp_007 | _off, _on (moment supervision) | 20 |
+| exp_008 | ICL and LoRA-4 at K = 1, 3, 5, 10, 25 | 30 |
+
+For EXP-002 through EXP-007 the unsuffixed config runs the first arm in
+the table. YAML `extends` inherits a sibling file, merging individual
+`model_args` keys. R1 is the default for later ablations. Training stops
+at the time budget or `--max-steps`, whichever comes first. A step cap
+allows synthetic pretraining up to half the steps. The effective batch
+is accumulated in smaller batches to limit memory use.
+
+Each ID gets `checkpoints/<id>/model.pt` and `outputs/<id>/` containing
+the resolved config, metrics and audit grid. Use a fresh `--exp-id` for
+reruns. Completed runs append to the ledger unless `--no-ledger` is set.
+EXP-008 also writes `adaptation_curve.json` and `adaptation_curve.png`.
+Its main metrics and grid use the adapted model at K=5. Passing
+`--eval-k` restricts the sweep to that K.
+
+Both model classes accept a training-only `CharVocab`. Use
+`batch = model.prepare_batch([(references, target)])` and
+`model.loss(batch)["loss"].backward()` for training. For generation,
+`model.eval().sample(references, text)` returns a canonical sample.
+`sample_many(references, texts)` reuses the writer encoding. Pass
+`nfe`, `solver` and `cfg_scale` for StrokeFlow or `bias` for the MDN.
+For unsegmented transcripts, `handwriting.model.conditioning.align_reference`
+uses the online CTC recognizer and leaves low-confidence words unaligned.

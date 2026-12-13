@@ -1,0 +1,24 @@
+exp_id: exp_002
+model: strokeflow_ic
+model_args:
+  representation: r1
+  max_seq_len: 1024
+  max_ref_len: 512
+  alignment: soft_gaussian
+  pen_mode: dequantize
+  lambda_p: 5.0
+  ref_text_drop_prob: 0.30
+  cond_drop_prob: 0.10
+  boundary_jitter: 0.15
+  pos_loss_weight: 0.1
+  moment_loss_weight: 0.0
+  var_reg_weight: 0.0
+sampling:
+  nfe: 12
+  solver: midpoint
+  cfg_scale: 1.5
+budget_minutes: 25
+batch_size: 32
+micro_batch_size: 4
+eval_k: 5
+character_dropout: true

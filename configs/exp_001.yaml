@@ -1,0 +1,13 @@
+exp_id: exp_001
+model: mdn_baseline
+model_args:
+  hidden: 448
+  mixtures: 20
+  max_seq_len: 1024
+sampling:
+  bias: 1.0
+budget_minutes: 10
+batch_size: 32
+micro_batch_size: 8
+eval_k: 5
+character_dropout: false

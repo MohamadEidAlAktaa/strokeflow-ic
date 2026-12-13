@@ -1,0 +1,5 @@
+extends: exp_006.yaml
+exp_id: exp_006_synth
+pretrain_minutes: 15
+pretrain_synthetic_steps: 100000
+pretrain_synthetic_writers: 5000

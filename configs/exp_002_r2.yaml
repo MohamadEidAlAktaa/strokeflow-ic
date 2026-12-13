@@ -1,0 +1,8 @@
+extends: exp_002.yaml
+exp_id: exp_002_r2
+batch_size: 128
+micro_batch_size: 16
+model_args:
+  representation: r2
+  max_seq_len: 192
+  max_ref_len: 96

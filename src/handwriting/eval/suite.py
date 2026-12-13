@@ -14,7 +14,7 @@ from torch.nn.utils.rnn import pad_sequence
 from ..repr.metrics import geometric_moments
 from ..repr.r1_arclength import encode_r1, resample_polyline
 from ..schema import CanonicalStrokeSample
-from .online_htr import _edit_counts
+from .online_htr import _edit_counts, compute_cer
 from .writer_id import writer_cosine_sim, writer_top1_top5, writer_verification_eer
 
 MOMENTS = ("mean_slant_angle", "aspect_ratio", "pen_lift_ratio", "baseline_slope")
@@ -91,9 +91,11 @@ def _diversity(groups, generated, real):
     return float((variances[0, valid] / variances[1, valid]).mean()) if valid.any() else 0.0
 
 
-def evaluate(cases, references, htr, writer, batch_size=32):
+def evaluate(cases, references, htr, writer, batch_size=32, *, audit_indices=()):
     """Evaluate one fixed reference set per writer, using only online models.
 
+    With nonempty audit_indices also return per-case CER and style cosine
+    in the requested order, reusing the same evaluator predictions.
     Diversity is zero when no repeated word has measurable real variance.
     A seen CER floor of 1e-8 keeps the ratio finite on perfect seen text.
     """
@@ -130,6 +132,17 @@ def evaluate(cases, references, htr, writer, batch_size=32):
     for i, s in enumerate(real):
         groups[s.writer_id, s.text].append(i)
     metrics["intra_writer_diversity_ratio"] = _diversity(groups, gen_m, real_m)
+    if audit_indices:
+        details = []
+        for i in audit_indices:
+            gallery = refs[[w == writers[i] for w in ref_writers]]
+            details.append(
+                dict(
+                    cer=compute_cer(predictions[i], real[i].text),
+                    writer_cos_sim=writer_cosine_sim(queries[i], gallery.mean(0)),
+                )
+            )
+        return metrics, details
     return metrics
 
 

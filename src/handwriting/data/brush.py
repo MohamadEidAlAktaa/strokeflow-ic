@@ -99,3 +99,32 @@ def load_processed_dataset(directory) -> list[CanonicalStrokeSample]:
             )
         )
     return samples
+
+
+def load_frozen_dataset(directory):
+    """Verify the frozen BRUSH partition and return writer-scoped lookup and manifests."""
+    from .splits import build_kshot_eval_manifest, compute_split_hash
+
+    directory = Path(directory)
+    splits = json.loads((directory / "splits.json").read_text(encoding="utf-8"))
+    if compute_split_hash(splits) != splits["split_hash"]:
+        raise ValueError("split hash mismatch")
+    frozen = Path(__file__).resolve().parents[3] / "experiments/brush_split_hash.json"
+    if directory.resolve() == frozen.parents[1] / "data/processed/brush":
+        expected = json.loads(frozen.read_text(encoding="utf-8"))
+        if any(splits[key] != value for key, value in expected.items()):
+            raise ValueError("BRUSH partition differs from committed split")
+    writers = splits["train"] + splits["val"] + splits["test"]
+    if len(set(writers)) != len(writers):
+        raise ValueError("overlapping writer partitions")
+    samples = load_processed_dataset(directory)
+    lookup = {(s.writer_id, s.sample_id): s for s in samples}
+    if len(lookup) != len(samples) or set(writers) != {s.writer_id for s in samples}:
+        raise ValueError("processed dataset does not match frozen writers")
+    path = directory / "val_kshot_manifest.json"
+    val = (
+        json.loads(path.read_text(encoding="utf-8"))
+        if path.exists()
+        else build_kshot_eval_manifest(samples, splits["val"])
+    )
+    return splits, lookup, {"val": val, "test": splits["manifest"]}
