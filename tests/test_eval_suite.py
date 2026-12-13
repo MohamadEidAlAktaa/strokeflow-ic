@@ -102,13 +102,19 @@ def test_htr_and_writer_training_padding_and_gradients(device):
     assert emb.shape == (3, 128) and logits.shape == (3, 6) and moments.shape == (3, 3)
     torch.testing.assert_close(emb.norm(dim=1), torch.ones(3, device=device))
     with torch.no_grad():
+        htr.eval()
+        writer.eval()
+        probs_e, _ = htr(x, lengths)
+        emb_e, logits_e, _ = writer(x, lengths, labels)
         single = x[:1, :9]
-        torch.testing.assert_close(htr(single)[0][0], probs[0, :5], atol=1e-5, rtol=1e-4)
+        torch.testing.assert_close(htr(single)[0][0], probs_e[0, :5], atol=1e-5, rtol=1e-4)
         single_emb, plain, _ = writer(single)
-        torch.testing.assert_close(single_emb[0], emb[0], atol=1e-5, rtol=1e-4)
-        assert float(plain[0, 0] - logits[0, 0]) == pytest.approx(
+        torch.testing.assert_close(single_emb[0], emb_e[0], atol=1e-5, rtol=1e-4)
+        assert float(plain[0, 0] - logits_e[0, 0]) == pytest.approx(
             writer.margin * writer.scale, abs=1e-4
         )
+        htr.train()
+        writer.train()
     loss = recognition + F.cross_entropy(logits, labels).cpu() + moments.square().mean().cpu()
     assert torch.isfinite(loss)
     loss.backward()

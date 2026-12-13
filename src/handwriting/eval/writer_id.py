@@ -25,10 +25,11 @@ class OnlineWriterEncoder(nn.Module):
                 nn.Conv1d(320, 384, 5, 1, 2),
             ]
         )
-        self.norms = nn.ModuleList(nn.LayerNorm(c) for c in (192, 256, 320, 384))
+        self.norms = nn.ModuleList(nn.BatchNorm1d(c) for c in (192, 256, 320, 384))
         self.attention = nn.Sequential(nn.Conv1d(384, 96, 1), nn.Tanh(), nn.Conv1d(96, 1, 1))
-        self.pool_norm = nn.LayerNorm(768)
+        self.pool_norm = nn.BatchNorm1d(768)
         self.project = nn.Linear(768, 128)
+        self.emb_norm = nn.BatchNorm1d(128)
         self.classifier = nn.Linear(128, num_writers, bias=False)
         self.moments = nn.Linear(128, 3)
 
@@ -47,7 +48,7 @@ class OnlineWriterEncoder(nn.Module):
         x = x.masked_fill(padding(x), 0)
         x = torch.cat([conv(x) for conv in self.branches], dim=1)
         for i, norm in enumerate(self.norms):
-            x = F.gelu(norm(x.transpose(1, 2))).transpose(1, 2)
+            x = F.gelu(norm(x))
             mask = padding(x)
             x = x.masked_fill(mask, 0)
             if i < len(self.layers):
@@ -57,7 +58,11 @@ class OnlineWriterEncoder(nn.Module):
         weights = self.attention(x).masked_fill(mask, -torch.inf).softmax(-1)
         mean = (x * weights).sum(-1)
         std = (((x - mean.unsqueeze(-1)).square() * weights).sum(-1) + 1e-6).sqrt()
-        style = self.project(self.pool_norm(torch.cat([mean, std], dim=1)))
+        pooled = torch.cat([mean, std], dim=1)
+        if self.training and pooled.size(0) == 1:
+            style = self.project(pooled)
+        else:
+            style = self.emb_norm(self.project(self.pool_norm(pooled)))
         embedding = F.normalize(style, dim=1)
         logits = F.linear(embedding, F.normalize(self.classifier.weight, dim=1))
         if labels is not None:
