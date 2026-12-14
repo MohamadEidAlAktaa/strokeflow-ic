@@ -1,0 +1,9 @@
+extends: exp_002_r2_abs.yaml
+exp_id: exp_002_r1_abs
+model_args:
+  representation: r1_abs
+  step: 0.10
+  max_ref_len: 192
+  max_seq_len: 576
+batch_size: 32
+micro_batch_size: 16

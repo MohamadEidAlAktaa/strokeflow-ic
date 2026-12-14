@@ -174,3 +174,38 @@ Both model classes accept a training-only `CharVocab`. Use
 `nfe`, `solver` and `cfg_scale` for StrokeFlow or `bias` for the MDN.
 For unsegmented transcripts, `handwriting.model.conditioning.align_reference`
 uses the online CTC recognizer and leaves low-confidence words unaligned.
+
+### Absolute-coordinate EXP-002
+
+Build the two BRUSH caches from the frozen partition, then run the 64-phrase
+overfit check for the desired representation.
+
+```sh
+.venv/bin/python scripts/precompute_cache.py --workers 10
+.venv/bin/python scripts/gate0_overfit.py --repr r2_abs
+.venv/bin/python scripts/gate0_overfit.py --repr r1_abs
+```
+
+Each cache in `data/processed/cache/<representation>/` contains packed
+float32 residuals and train-writer statistics. R2 fits use tolerance 0.02.
+R1 uses step 0.10. For finer R1 sampling, build with `--repr r1_abs --step 0.05`
+in a separate `--cache-dir` and set `model_args.step` to 0.05 in the config.
+The runner checks the split hash, representation and resolution.
+
+Gate 0 writes `metrics.json` and `audit_grid.png` under
+`outputs/gate0_<representation>/`. It disables augmentation, random prompt
+cropping and condition dropout. Sampling uses predicted durations and both
+guidance scales set to one. Check that both `flow_blind_ratio` and
+`cer_overall` are below 0.15 before starting the corresponding experiment.
+
+```sh
+.venv/bin/python scripts/run_experiment.py --config configs/exp_002_r2_abs.yaml
+.venv/bin/python scripts/run_experiment.py --config configs/exp_002_r1_abs.yaml
+```
+
+These arms sample complete training targets within the token cap, batch by
+length, and apply the same affine transform to a writer's prompt and target.
+During training a random contiguous reference window supplies keys and values
+shared across the six blocks (`static_reference: true`). The default schedule
+uses 100 warmup steps and cosine decay to step 2000, with validation snapshots
+every 500 steps. Use `--cfg-text` and `--cfg-style` for independent guidance.

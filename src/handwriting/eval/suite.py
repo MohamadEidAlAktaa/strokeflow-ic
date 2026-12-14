@@ -11,20 +11,11 @@ import numpy as np
 import torch
 from torch.nn.utils.rnn import pad_sequence
 
-from ..repr.metrics import geometric_moments
-from ..repr.r1_arclength import encode_r1, resample_polyline
+from ..repr.metrics import MOMENTS as MOMENTS, moment_vector
+from ..repr.r1_arclength import encode_r1
 from ..schema import CanonicalStrokeSample
 from .online_htr import _edit_counts, compute_cer
 from .writer_id import writer_cosine_sim, writer_top1_top5, writer_verification_eer
-
-MOMENTS = ("mean_slant_angle", "aspect_ratio", "pen_lift_ratio", "baseline_slope")
-
-
-def moment_vector(sample):
-    # Count lifts at the same arc-length spacing across pen devices,
-    # skeletons and generated samples, independent of their sampling rate.
-    values = geometric_moments(resample_polyline(sample)[0])
-    return np.array([values[k] for k in MOMENTS])
 
 
 def legibility_metrics(predictions, texts, seen_sets):

@@ -8,8 +8,17 @@ import torch
 from torch import nn
 from torch.nn.utils.rnn import pad_sequence
 
+from ..data.cache import CachedStroke
 from ..eval.online_htr import CharVocab, forced_align
-from ..eval.suite import moment_vector
+from ..repr.abs_coords import (
+    GEOM_DIMS,
+    ChannelStats,
+    decode_r1_abs,
+    decode_r2_abs,
+    encode_r1_abs,
+    encode_r2_abs,
+)
+from ..repr.metrics import moment_vector
 from ..repr.r1_arclength import decode_r1, encode_r1, resample_polyline
 from ..repr.r2_bezier import continuous_to_r2, decode_r2, encode_r2_with_chars, r2_to_continuous
 from ..schema import CanonicalStrokeSample
@@ -33,8 +42,20 @@ class Batch:
     real_variance: torch.Tensor | None = None
 
 
-def encode(sample, representation):
-    if representation == "r1":
+def encode(sample, representation, stats=None, step=0.1):
+    if isinstance(sample, CachedStroke):
+        if (
+            stats is None
+            or sample.geom.shape[1] != len(stats.mean)
+            or not math.isclose(sample.w_bar, stats.w_bar, rel_tol=1e-6)
+        ):
+            raise ValueError("cached stroke incompatible with model statistics")
+        seq, ids = stats.normalize(sample.geom, sample.pen), sample.char_ids
+    elif representation == "r1_abs":
+        seq, ids = encode_r1_abs(sample, stats, step)
+    elif representation == "r2_abs":
+        seq, ids = encode_r2_abs(sample, stats)
+    elif representation == "r1":
         seq, ids = encode_r1(sample)
         if ids is None:
             ids = np.full(len(seq), -1)
@@ -44,9 +65,13 @@ def encode(sample, representation):
     return torch.from_numpy(seq), torch.as_tensor(ids, dtype=torch.long)
 
 
-def decode(tokens, representation, text, writer_id):
+def decode(tokens, representation, text, writer_id, stats=None):
     seq = tokens.detach().float().cpu().numpy()
-    if representation == "r1":
+    if representation == "r1_abs":
+        xy_lift = decode_r1_abs(seq, len(text), stats)
+    elif representation == "r2_abs":
+        xy_lift = decode_r2_abs(seq, len(text), stats)
+    elif representation == "r1":
         xy_lift = decode_r1(seq)
         xy_lift[-1, 2] = 1
     else:
@@ -60,8 +85,8 @@ def _mask(sequences, width, device):
     return torch.arange(width, device=device)[None] < lengths[:, None]
 
 
-def _reference(sample, vocab, representation):
-    seq, indices = encode(sample, representation)
+def _reference(sample, vocab, representation, stats, step):
+    seq, indices = encode(sample, representation, stats, step)
     # Zero identifies unaligned tokens and padding. Phase resets at word boundaries.
     ids = torch.tensor([0, *vocab.encode(sample.text)])[indices + 1]
     t = torch.arange(len(seq))
@@ -76,20 +101,54 @@ def _reference(sample, vocab, representation):
 class ConditionedGenerator(nn.Module):
     """Prepare a list of (reference words, target word) pairs or a single prompt."""
 
-    def __init__(self, vocab, representation, style_width, text_dim, max_seq_len, alignment):
+    def __init__(
+        self,
+        vocab,
+        representation,
+        style_width,
+        text_dim,
+        max_seq_len,
+        alignment,
+        *,
+        stats=None,
+        step=0.10,
+    ):
         super().__init__()
-        if representation not in ("r1", "r2") or max_seq_len < 2:
-            raise ValueError("expected r1 or r2 and at least two token slots")
+        if representation not in ("r1", "r2", *GEOM_DIMS) or max_seq_len < 2:
+            raise ValueError("invalid representation or sequence length")
         self.vocab = vocab if vocab is not None else CharVocab([chr(i) for i in range(32, 127)])
         self.representation = representation
-        self.in_dim = 3 if representation == "r1" else 7
+        self.in_dim = 3 if representation.startswith("r1") else 7
+        self.absolute = representation in GEOM_DIMS
+        self.step = step
+        self.max_target_len = max_seq_len - 1
+        self.stats = None
+        if self.absolute:
+            if stats is None or stats.representation != representation or step <= 0:
+                raise ValueError("absolute models require matching ChannelStats and positive step")
+            self.register_buffer("stats_mean", torch.tensor(stats.mean))
+            self.register_buffer("stats_std", torch.tensor(stats.std))
+            self.register_buffer("w_bar", torch.tensor(stats.w_bar))
+            self._refresh_stats(self, None)
+            self.register_load_state_dict_post_hook(self._refresh_stats)
         self.alignment = alignment
         self.max_seq_len = max_seq_len
         self.style_encoder = FactorizedStyleEncoder(self.in_dim, style_width)
         self.duration = CharDurationPredictor(len(self.vocab))
-        nn.init.constant_(self.duration.out.bias, math.log(40 if representation == "r1" else 6))
+        initial = {"r1": 40, "r1_abs": 2 / step, "r2": 6, "r2_abs": 6}
+        nn.init.constant_(self.duration.out.bias, math.log(initial[representation]))
         self.embedding = nn.Embedding(len(self.vocab), text_dim, padding_idx=0)
         self.moment_loss_weight = self.var_reg_weight = 0.0
+
+    @staticmethod
+    def _refresh_stats(model, incompatible_keys):
+        # Keep NumPy preprocessing off the accelerator, including after checkpoint reload.
+        model.stats = ChannelStats(
+            model.representation,
+            model.w_bar.item(),
+            model.stats_mean.cpu().numpy(),
+            model.stats_std.cpu().numpy(),
+        )
 
     @property
     def device(self):
@@ -103,10 +162,31 @@ class ConditionedGenerator(nn.Module):
             raise ValueError("expected nonempty target text")
         rows = []
         for refs in references:
-            words = [_reference(s, self.vocab, self.representation) for s in refs if len(s.points)]
+            words = [
+                _reference(s, self.vocab, self.representation, self.stats, self.step)
+                for s in refs
+                if len(s.pen if isinstance(s, CachedStroke) else s.points)
+            ]
             if not words:
                 raise ValueError("each prompt needs some ink")
-            rows.append(tuple(torch.cat(parts) for parts in zip(*words)))
+            # At evaluation, spend the fixed budget across all K references.
+            # A single prefix of the concatenation can exclude every word but one.
+            if self.absolute and not self.training and len(words) > 1:
+                budget, remainder = divmod(self.max_ref_len, len(words))
+                words = [
+                    tuple(t[: budget + (i < remainder)] for t in word)
+                    for i, word in enumerate(words)
+                ]
+            row = tuple(torch.cat(parts) for parts in zip(*words))
+            if self.absolute and len(row[0]) > self.max_ref_len:
+                windows = len(row[0]) - self.max_ref_len + 1
+                start = (
+                    int(torch.randint(windows, ()))
+                    if self.training and self.random_ref_window
+                    else 0
+                )
+                row = tuple(x[start : start + self.max_ref_len] for x in row)
+            rows.append(row)
         strokes, labels, phases = zip(*rows)
         ref = self._pad(strokes)
         return Batch(
@@ -132,26 +212,52 @@ class ConditionedGenerator(nn.Module):
         for text in texts:
             batch.text = torch.tensor([self.vocab.encode(text)], device=self.device)
             tokens = self._sample_tokens(batch, reference, **options)
-            samples.append(decode(tokens, self.representation, text, ref_samples[0].writer_id))
+            samples.append(
+                decode(tokens, self.representation, text, ref_samples[0].writer_id, self.stats)
+            )
         return samples
+
+    def prepare_cached_batch(self, pairs):
+        """Use packed samples for references and targets without any curve fitting."""
+        pairs = list(pairs)
+        if not self.absolute or not all(
+            isinstance(s, CachedStroke) for refs, target in pairs for s in (*refs, target)
+        ):
+            raise ValueError("expected absolute cached pairs")
+        batch = self.prepare_batch(pairs)
+        if self.device.type == "mps":
+            # Reuse Metal graphs across batches with different longest phrases.
+            width = batch.target.size(1)
+            extra = min((-width) % 32, self.max_target_len - width)
+            batch.target = nn.functional.pad(batch.target, (0, 0, 0, extra))
+            batch.mask = nn.functional.pad(batch.mask, (0, extra))
+            extra = (-batch.text.size(1)) % 16
+            batch.text = nn.functional.pad(batch.text, (0, extra))
+            batch.durations = nn.functional.pad(batch.durations, (0, extra))
+        return batch
 
     def prepare_batch(self, pairs):
         refs, targets = zip(*pairs)
         batch = self.prompt(refs, [s.text for s in targets])
         sequences, counts, lengths = [], [], []
         for sample in targets:
-            seq, ids = encode(sample, self.representation)
+            seq, ids = encode(sample, self.representation, self.stats, self.step)
             if not len(seq):
                 raise ValueError("empty target")
             lengths.append(len(seq))
-            sequences.append(seq[: self.max_seq_len - 1])
+            sequences.append(seq[: self.max_target_len])
             counts.append(compute_char_durations(ids, len(sample.text)))
         batch.target = self._pad(sequences)
         batch.mask = _mask(sequences, batch.target.size(1), self.device)
         batch.durations = self._pad(counts)
         batch.full_lengths = torch.tensor(lengths, device=self.device)[:, None]
         if self.moment_loss_weight or self.var_reg_weight:
-            values = [np.stack([moment_vector(s) for s in group]) for group in refs]
+            values = [
+                np.stack(
+                    [s.moments if isinstance(s, CachedStroke) else moment_vector(s) for s in group]
+                )
+                for group in refs
+            ]
             batch.moments = torch.tensor(
                 np.stack([v.mean(0) for v in values]), device=self.device, dtype=torch.float32
             )
@@ -163,9 +269,14 @@ class ConditionedGenerator(nn.Module):
     def target_track(self, batch, style, jitter=0.0):
         log_dur = self.duration(batch.text, style)
         valid = batch.text != 0
+        # BRUSH spaces have no pen samples. Giving each a mandatory token at
+        # inference lengthens the sequence relative to its training alignment.
+        if self.absolute and " " in self.vocab.ids:
+            ink = valid & (batch.text != self.vocab.ids[" "])
+            valid = torch.where(ink.any(1, keepdim=True), ink, valid)
         if batch.target is None:
             durations = log_dur.clamp(0, math.log(self.max_seq_len)).exp().round() * valid
-            width = min(self.max_seq_len - 1, int(durations.sum().item()))
+            width = min(self.max_target_len, int(durations.sum().item()))
             lengths = width
             loss = None
         else:

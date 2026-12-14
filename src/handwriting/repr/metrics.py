@@ -92,3 +92,13 @@ def geometric_moments(sample):
         mean_stroke_length=float(np.linalg.norm(delta, axis=1).sum() / max(1, lifts)),
         baseline_slope=float(slope),
     )
+
+
+MOMENTS = ("mean_slant_angle", "aspect_ratio", "pen_lift_ratio", "baseline_slope")
+
+
+def moment_vector(sample):
+    # Count lifts at the same arc-length spacing across pen devices,
+    # skeletons and generated samples, independent of their sampling rate.
+    values = geometric_moments(resample_polyline(sample)[0])
+    return np.array([values[k] for k in MOMENTS])

@@ -2,12 +2,14 @@
 
 import argparse
 import json
+import math
 import random
 import re
 import subprocess
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from itertools import accumulate
 from pathlib import Path
 from time import perf_counter
 
@@ -20,6 +22,7 @@ from handwriting.data.augment import (
     PairConsistentAugmentor,
 )
 from handwriting.data.brush import load_frozen_dataset
+from handwriting.data.cache import CachedStrokeDataset, affine_pair
 from handwriting.data.glyphs import GLYPHS
 from handwriting.data.synthetic import SyntheticWriterGenerator
 from handwriting.eval.online_htr import CharVocab, OnlineCTCHTR
@@ -51,11 +54,18 @@ def parse_args():
     parser.add_argument("--exp-id")
     parser.add_argument("--data-dir")
     parser.add_argument("--eval-dir")
+    parser.add_argument("--cache-dir")
+    parser.add_argument("--cfg-text", type=float)
+    parser.add_argument("--cfg-style", type=float)
     for arg in ("max-steps", "eval-k", "max-eval-writers", "max-targets-per-writer"):
         parser.add_argument("--" + arg, type=int)
     parser.add_argument("--no-ledger", action="store_true", default=None)
     args = vars(parser.parse_args())
     config = read_config(args.pop("config"))
+    for key in ("cfg_text", "cfg_style"):
+        value = args.pop(key)
+        if value is not None:
+            config.setdefault("sampling", {})[key] = value
     if args["eval_k"] is not None and config.get("sweep_k"):
         config["sweep_k"] = [args["eval_k"]]
     cfg = dict(
@@ -69,7 +79,7 @@ def parse_args():
         data_dir="data/processed/brush",
         eval_dir="checkpoints/eval",
         no_ledger=False,
-        character_dropout=True,
+        character_dropout=not (args["cache_dir"] or config.get("cache_dir")),
         pretrain_synthetic_steps=0,
         pretrain_synthetic_writers=5000,
     )
@@ -93,6 +103,8 @@ def parse_args():
     ):
         if key in cfg and cfg[key] <= 0:
             parser.error(f"{key} must be positive")
+    if cfg.get("warmup_steps", 0) < 0 or cfg.get("audit_every", 0) < 0:
+        parser.error("warmup_steps and audit_every must be nonnegative")
     if cfg["pretrain_synthetic_steps"] < 0 or (
         cfg.get("pretrain_minutes")
         and not 0 < cfg["pretrain_minutes"] < cfg.get("budget_minutes", 0)
@@ -173,7 +185,79 @@ class TrainingPairs:
         raise ValueError("character dropout exhausted training references")
 
 
-def train(model, pairs, cfg):
+def load_cache(cfg, splits):
+    args = cfg["model_args"]
+    name = args["representation"]
+    directory = Path(cfg["cache_dir"])
+    if (directory / name).is_dir():
+        directory /= name
+    dataset = CachedStrokeDataset(directory, splits=splits)
+    if (
+        dataset.stats.representation != name
+        or (name == "r1_abs" and dataset.step != args.get("step", 0.10))
+        or (name == "r2_abs" and dataset.eps != 0.02)
+    ):
+        raise ValueError("cache does not match requested representation or resolution")
+    return dataset
+
+
+class CachedPairs:
+    """Keep full transcripts, reserving the fixed reference budget even for long prompts."""
+
+    def __init__(self, dataset, splits, cfg, max_target_len):
+        groups = defaultdict(list)
+        allowed = set(splits["train"])
+        for s in dataset:
+            if s.writer_id in allowed and s.text and len(s.pen):
+                groups[s.writer_id].append(s)
+        # Group similar target lengths so padding costs at most 31 tokens.
+        # Equal total mass per writer preserves writer-uniform sampling.
+        buckets = defaultdict(list)
+        for group in groups.values():
+            targets = [s for s in group if len(s.pen) <= max_target_len]
+            if len(group) > 1:
+                for target in targets:
+                    buckets[(len(target.pen) - 1) // 32].append((group, target, 1 / len(targets)))
+        if not buckets:
+            raise ValueError("no eligible cached training pairs")
+        self.buckets = []
+        self.weights = []
+        for rows in buckets.values():
+            cumulative = list(accumulate(weight for _, _, weight in rows))
+            self.buckets.append((rows, cumulative))
+            self.weights.append(cumulative[-1])
+        self.k = cfg["train_k"]
+        self.size = cfg.get("micro_batch_size", cfg["batch_size"])
+        self.pending = []
+        self.rng = random.Random(cfg["seed"])
+
+    def draw(self, synthetic, progress):
+        rng = self.rng
+        if not self.pending:
+            rows, weights = rng.choices(self.buckets, self.weights)[0]
+            self.pending = rng.choices(rows, cum_weights=weights, k=self.size)
+        group, target, _ = self.pending.pop()
+        refs = [s for s in rng.sample(group, min(self.k + 1, len(group))) if s is not target][
+            : self.k
+        ]
+        return affine_pair(
+            refs,
+            target,
+            slant=rng.uniform(-10, 10),
+            sx=rng.uniform(0.9, 1.1),
+            sy=rng.uniform(0.9, 1.1),
+        )
+
+
+def cosine_lr(base, step, steps, warmup):
+    """Zero-based optimizer step, with linear warmup and a cosine decay."""
+    warmup = min(warmup, steps)
+    if step < warmup:
+        return base * (step + 1) / warmup
+    return base * 0.5 * (1 + math.cos(math.pi * (step - warmup) / (steps - warmup)))
+
+
+def train(model, pairs, cfg, *, audit=None, on_log=None):
     model.train()
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg["lr"], weight_decay=0.01)
     size = cfg["batch_size"]
@@ -184,7 +268,11 @@ def train(model, pairs, cfg):
     pre_steps = cfg["pretrain_synthetic_steps"]
     if limit and pre_steps:
         pre_steps = min(pre_steps, limit // 2)
-    use_bf16 = cfg["device"] == "mps" and cfg.get("amp_bf16", True) and cfg["model"] == "strokeflow_ic"
+    use_amp = cfg["device"] == "mps" and cfg["model"] == "strokeflow_ic"
+    fp16 = cfg.get("amp_fp16", False)
+    use_amp = use_amp and (fp16 or cfg.get("amp_bf16", True))
+    dtype = torch.float16 if fp16 else torch.bfloat16
+    prepare = model.prepare_cached_batch if cfg.get("cache_dir") else model.prepare_batch
     started = perf_counter()
     step = 0
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -203,38 +291,42 @@ def train(model, pairs, cfg):
                 progress = max(
                     i / steps if steps else 0, elapsed / (60 * minutes) if minutes else 0
                 )
+                if limit and "warmup_steps" in cfg:
+                    for param_group in optimizer.param_groups:
+                        param_group["lr"] = cosine_lr(cfg["lr"], step, limit, cfg["warmup_steps"])
                 optimizer.zero_grad(set_to_none=True)
+                log_step = i == 0 or (i + 1) % cfg["log_every"] == 0 or i + 1 == steps
                 logs = defaultdict(float)
                 micro_groups = [
                     [pairs.draw(synthetic, progress) for _ in range(min(micro, size - off))]
                     for off in range(0, size, micro)
                 ]
-                next_fut = pool.submit(model.prepare_batch, micro_groups[0])
+                next_fut = pool.submit(prepare, micro_groups[0])
                 for idx, group in enumerate(micro_groups):
                     batch = next_fut.result()
                     if idx + 1 < len(micro_groups):
-                        next_fut = pool.submit(model.prepare_batch, micro_groups[idx + 1])
+                        next_fut = pool.submit(prepare, micro_groups[idx + 1])
                     n = len(group)
-                    ac = (
-                        torch.autocast("mps", dtype=torch.bfloat16)
-                        if use_bf16
-                        else nullcontext()
-                    )
+                    ac = torch.autocast("mps", dtype=dtype) if use_amp else nullcontext()
                     with ac:
                         terms = model.loss(batch)
                     (terms["loss"] * (n / size)).backward()
-                    for key, value in terms.items():
-                        logs[key] += value.detach() * (n / size)
+                    if log_step:
+                        for key, value in terms.items():
+                            logs[key] += value.detach() * (n / size)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
                 optimizer.step()
                 step += 1
                 i += 1
-                if i == 1 or i % cfg["log_every"] == 0 or i == steps:
-                    values = {k: float(v) for k, v in logs.items()}
+                if log_step:
+                    values = dict(zip(logs, torch.stack(list(logs.values())).tolist()))
+                    if on_log:
+                        on_log(step, values)
                     print(
                         json.dumps(
                             dict(
                                 phase=phase,
+                                lr=optimizer.param_groups[0]["lr"],
                                 step=step,
                                 iterations_per_sec=i / (perf_counter() - start),
                                 **values,
@@ -243,6 +335,12 @@ def train(model, pairs, cfg):
                         ),
                         flush=True,
                     )
+                if audit and cfg.get("audit_every") and step % cfg["audit_every"] == 0:
+                    # Evaluation re-seeds sampling. Preserve the training noise/window stream.
+                    devices = [0] if cfg["device"] == "mps" else []
+                    with torch.random.fork_rng(devices=devices, device_type=cfg["device"]):
+                        audit(step)
+                    model.train()
     if cfg["device"] == "mps":
         torch.mps.synchronize()
     return step, perf_counter() - started
@@ -321,6 +419,9 @@ def score(model, groups, evaluators, cfg, adapt, train_time, grid):
         save_audit_grid(rows, grid)
     else:
         metrics = result
+    if model.absolute:
+        drift = [math.dist(c.generated.points[-1, :2], c.held_out.points[-1, :2]) for c in cases]
+        metrics["endpoint_drift"] = sum(drift) / len(drift)
     metrics.update(
         train_time_s=train_time,
         infer_chars_per_sec=sum(len(c.held_out.text) for c in cases) / infer_time,
@@ -378,17 +479,35 @@ def main():
     torch.manual_seed(cfg["seed"])
     vocab = CharVocab(train_data)
     generator = {"strokeflow_ic": StrokeFlowIC, "mdn_baseline": MDNBaseline}[cfg["model"]]
-    model = generator(vocab, **cfg.get("model_args", {})).to(cfg["device"])
+    options = cfg.get("model_args", {}).copy()
+    if cfg.get("cache_dir"):
+        if cfg["pretrain_synthetic_steps"] or cfg["character_dropout"]:
+            raise ValueError(
+                "cached runs use affine augmentation without synthetic or character dropout"
+            )
+        dataset = load_cache(cfg, splits)
+        options["stats"] = dataset.stats
+    model = generator(vocab, **options).to(cfg["device"])
     print(
         f"{generator.__name__} parameters = {sum(p.numel() for p in model.parameters()):,}",
         flush=True,
     )
-    pairs = TrainingPairs(train_data, cfg)
+    pairs = (
+        CachedPairs(dataset, splits, cfg, model.max_target_len)
+        if cfg.get("cache_dir")
+        else TrainingPairs(train_data, cfg)
+    )
     output.mkdir(parents=True)
     checkpoint.mkdir(parents=True)
     snapshot = output / "config.yaml"
     snapshot.write_text(yaml.safe_dump(cfg, sort_keys=True))
-    steps, train_time = train(model, pairs, cfg)
+
+    def audit(step):
+        subset = [(refs, targets[:1]) for refs, targets in groups[ks[0]][:6]]
+        metrics = score(model, subset, evaluators, cfg, False, 0, output / f"audit_{step:06d}.png")
+        write_json(output / f"audit_{step:06d}.json", metrics)
+
+    steps, train_time = train(model, pairs, cfg, audit=audit)
     torch.save(
         dict(
             state_dict=model.state_dict(),
