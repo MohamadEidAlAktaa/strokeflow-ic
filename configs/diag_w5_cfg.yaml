@@ -1,0 +1,13 @@
+extends: w5_synth_pretrain.yaml
+exp_id: diag_w5_cfg
+eval_only: true
+init_checkpoint: /vol/runs/w5_synth_pretrain/checkpoints/w5_synth_pretrain/model.pt
+oracle_duration_diag: false
+sampling:
+  nfe: 40
+  solver: euler
+  cfg_text: 2.0
+  cfg_style: 3.0
+  style_cfg_interval: null
+  decode_guardrails: false
+cfg_sweep: [[1.5, 3.0], [2.0, 2.0], [2.0, 2.5], [2.0, 3.0], [2.5, 3.0]]

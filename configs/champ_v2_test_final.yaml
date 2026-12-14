@@ -1,0 +1,10 @@
+extends: champ_v2_kshot_lora8.yaml
+exp_id: champ_v2_test_final
+oracle_duration_diag: false
+sampling:
+  nfe: 40
+  solver: euler
+  cfg_text: 2.0
+  cfg_style: 2.5
+  style_cfg_interval: null
+  decode_guardrails: false

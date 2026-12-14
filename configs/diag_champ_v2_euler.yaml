@@ -1,0 +1,13 @@
+extends: champ_v2_static.yaml
+exp_id: diag_champ_v2_euler
+eval_only: true
+init_checkpoint: /vol/runs/champ_v2_static/checkpoints/champ_v2_static/model.pt
+oracle_duration_diag: false
+sampling:
+  nfe: 40
+  solver: euler
+  cfg_text: 2.0
+  cfg_style: 3.0
+  style_cfg_interval: null
+  decode_guardrails: false
+cfg_sweep: [[1.5, 3.0], [2.0, 2.5], [2.0, 3.0], [2.5, 3.0]]
