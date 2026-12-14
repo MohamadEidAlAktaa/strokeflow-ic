@@ -1,0 +1,3 @@
+extends: w1_base.yaml
+exp_id: w7_chardrop
+character_dropout: true

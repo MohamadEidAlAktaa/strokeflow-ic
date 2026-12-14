@@ -87,7 +87,7 @@ def sync_data():
     image=image,
     gpu="L40S",
     volumes={"/vol": vol},
-    timeout=2400,
+    timeout=5400,
     min_containers=0,
     single_use_containers=True,
 )
