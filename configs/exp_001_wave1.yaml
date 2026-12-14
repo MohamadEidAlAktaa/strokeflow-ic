@@ -1,0 +1,5 @@
+extends: exp_001.yaml
+exp_id: exp_001_wave1
+max_steps: 8000
+batch_size: 64
+micro_batch_size: 64

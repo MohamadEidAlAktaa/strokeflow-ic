@@ -40,6 +40,8 @@ class Batch:
     target_start: int = 0
     moments: torch.Tensor | None = None
     real_variance: torch.Tensor | None = None
+    writer_ids: torch.Tensor | None = None
+    char_starts: torch.Tensor | None = None
 
 
 def encode(sample, representation, stats=None, step=0.1):
@@ -112,6 +114,12 @@ class ConditionedGenerator(nn.Module):
         *,
         stats=None,
         step=0.10,
+        style_dim=32,
+        bn_neck=False,
+        num_train_writers=0,
+        scale=24.0,
+        margin=0.25,
+        margin_warmup_steps=500,
     ):
         super().__init__()
         if representation not in ("r1", "r2", *GEOM_DIMS) or max_seq_len < 2:
@@ -133,12 +141,22 @@ class ConditionedGenerator(nn.Module):
             self.register_load_state_dict_post_hook(self._refresh_stats)
         self.alignment = alignment
         self.max_seq_len = max_seq_len
-        self.style_encoder = FactorizedStyleEncoder(self.in_dim, style_width)
-        self.duration = CharDurationPredictor(len(self.vocab))
+        self.style_encoder = FactorizedStyleEncoder(
+            self.in_dim,
+            style_width,
+            style_dim,
+            bn_neck=bn_neck,
+            num_train_writers=num_train_writers,
+            scale=scale,
+            margin=margin,
+            margin_warmup_steps=margin_warmup_steps,
+        )
+        self.writer_indices = {}
+        self.duration = CharDurationPredictor(len(self.vocab), style_dim)
         initial = {"r1": 40, "r1_abs": 2 / step, "r2": 6, "r2_abs": 6}
         nn.init.constant_(self.duration.out.bias, math.log(initial[representation]))
         self.embedding = nn.Embedding(len(self.vocab), text_dim, padding_idx=0)
-        self.moment_loss_weight = self.var_reg_weight = 0.0
+        self.moment_loss_weight = self.var_reg_weight = self.supcon_loss_weight = 0.0
 
     @staticmethod
     def _refresh_stats(model, incompatible_keys):
@@ -202,20 +220,51 @@ class ConditionedGenerator(nn.Module):
         return self.sample_many(ref_samples, [text], **options)[0]
 
     @torch.no_grad()
-    def sample_many(self, ref_samples, texts, **options):
+    def sample_many(self, ref_samples, texts, *, decode_guardrails=False, **options):
         """Reuse the writer's tokens and style for independent target words."""
         if not texts or not all(texts):
             raise ValueError("expected nonempty target text")
         batch = self.prompt([ref_samples], [texts[0]])
         reference = self.style_encoder(batch.ref, batch.ref_mask)
         samples = []
+        draws = self._draws(batch, reference, texts, **options)
+        for text, (tokens, starts) in zip(texts, draws, strict=True):
+            tokens = tokens.float().cpu()
+            raw = tokens[:, -1].mean().item()
+            if decode_guardrails:
+                self._guardrails(tokens, text, starts.cpu())
+            sample = decode(tokens, self.representation, text, ref_samples[0].writer_id, self.stats)
+            sample.meta.update(lift_rate_raw=raw, decode_guardrails=decode_guardrails)
+            samples.append(sample)
+        return samples
+
+    def _draws(self, batch, reference, texts, **options):
         for text in texts:
             batch.text = torch.tensor([self.vocab.encode(text)], device=self.device)
             tokens = self._sample_tokens(batch, reference, **options)
-            samples.append(
-                decode(tokens, self.representation, text, ref_samples[0].writer_id, self.stats)
+            yield tokens, batch.char_starts[0]
+
+    def _guardrails(self, tokens, text, starts):
+        """Break implausible chords and word boundaries in physical coordinates."""
+        n = len(tokens)
+        if n < 2:
+            return
+        if self.absolute:
+            xy = tokens[:, :2] * torch.from_numpy(self.stats.std[:2]) + torch.from_numpy(
+                self.stats.mean[:2]
             )
-        return samples
+            xy[:, 0] += torch.linspace(0, len(text) * self.stats.w_bar, n)
+            delta = xy.diff(dim=0)
+        else:
+            delta = tokens[1:, :2]
+        jumps = delta.norm(dim=-1)
+        breaks = jumps > 3.5 * jumps.quantile(0.5)
+        for i, char in enumerate(text):
+            if i and text[i - 1].isspace() and not char.isspace() and 0 < starts[i] < n:
+                breaks[starts[i] - 1] = True
+        # R2 moves start a stroke, R1 lifts end the preceding stroke.
+        pen = tokens[1:, -1] if self.representation.startswith("r2") else tokens[:-1, -1]
+        pen[breaks] = 1
 
     def prepare_cached_batch(self, pairs):
         """Use packed samples for references and targets without any curve fitting."""
@@ -251,6 +300,19 @@ class ConditionedGenerator(nn.Module):
         batch.mask = _mask(sequences, batch.target.size(1), self.device)
         batch.durations = self._pad(counts)
         batch.full_lengths = torch.tensor(lengths, device=self.device)[:, None]
+        if self.training and (self.style_encoder.classifier is not None or self.supcon_loss_weight):
+            # The runner preassigns the complete frozen training partition. Standalone
+            # training assigns contiguous IDs once, preserving them across batches.
+            labels = [
+                self.writer_indices.setdefault(s.writer_id, len(self.writer_indices))
+                for s in targets
+            ]
+            if (
+                self.style_encoder.classifier is not None
+                and max(labels) >= self.style_encoder.classifier.out_features
+            ):
+                raise ValueError("num_train_writers is smaller than the training writer set")
+            batch.writer_ids = torch.tensor(labels, device=self.device)
         if self.moment_loss_weight or self.var_reg_weight:
             values = [
                 np.stack(
@@ -288,6 +350,8 @@ class ConditionedGenerator(nn.Module):
             # Spread unlabelled connectors proportionally over the word.
             lengths = batch.full_lengths
         durations = durations * (lengths / durations.sum(1, keepdim=True).clamp_min(1))
+        if batch.target is None:
+            batch.char_starts = (durations.cumsum(1) - durations).round().long()
         q, phase = build_alignment_track(batch.text, durations, width, self.alignment, jitter)
         track = torch.cat((q @ self.embedding(batch.text), phase), -1)
         return track[:, batch.target_start :], loss

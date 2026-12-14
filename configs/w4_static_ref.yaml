@@ -1,0 +1,5 @@
+extends: w1_base.yaml
+exp_id: w4_static_ref
+model_args:
+  static_reference: true
+  prefix_lm_mask: false

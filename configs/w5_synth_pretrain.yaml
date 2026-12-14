@@ -1,0 +1,4 @@
+extends: w1_base.yaml
+exp_id: w5_synth_pretrain
+pretrain_synthetic_steps: 2000
+pretrain_synthetic_writers: 135

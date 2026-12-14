@@ -1,0 +1,6 @@
+extends: w1_base.yaml
+exp_id: w3_r1_abs
+micro_batch_size: 32
+model_args:
+  representation: r1_abs
+  max_seq_len: 896

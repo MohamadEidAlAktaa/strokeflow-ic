@@ -12,3 +12,6 @@ batch_size: 32
 micro_batch_size: 16
 eval_k: 5
 character_dropout: false
+lr: 0.0005
+warmup_steps: 200
+max_targets_per_writer: 15

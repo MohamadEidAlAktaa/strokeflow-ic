@@ -8,6 +8,16 @@ from torch import nn
 from torch.nn import functional as F
 
 from .conditioning import ConditionedGenerator
+from .style_encoder import supcon_loss
+
+
+def prefix_attention_mask(ref_mask, target_mask):
+    """SDPA uses True for allowed keys. Only target queries see target keys."""
+    valid = torch.cat((ref_mask, target_mask), 1)
+    n = ref_mask.size(1)
+    allowed = valid[:, None, None, :].expand(-1, 1, valid.size(1), -1).clone()
+    allowed[:, :, :n, n:] = False
+    return allowed
 
 
 def _rotate(x, cos, sin):
@@ -32,7 +42,7 @@ class Attention(nn.Module):
         if reference_kv is not None:
             ref_k, ref_v = reference_kv
             k, v = torch.cat((ref_k, k), 2), torch.cat((ref_v, v), 2)
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=valid[:, None, None, :])
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=valid)
         return self.proj(out.transpose(1, 2).reshape(b, n, d))
 
 
@@ -49,18 +59,37 @@ class Block(nn.Module):
         self.up = nn.Linear(d, 2 * hidden)
         self.down = nn.Linear(hidden, d)
 
-    def forward(self, x, condition, valid, rope, reference_kv=None):
+    def forward(self, x, condition, valid, rope, reference_kv=None, prefix_len=0):
         x = x.float()
-        a, b, g, c, d, h = (condition + self.offset).unbind(1)
-        attention = self.attn(
-            torch.addcmul(a[:, None], self.norm1(x), 1 + b[:, None]),
-            valid,
-            rope,
-            reference_kv,
-        )
-        x = torch.addcmul(x, g[:, None], attention)
-        u, v = self.up(torch.addcmul(c[:, None], self.norm2(x), 1 + d[:, None])).chunk(2, -1)
-        return torch.addcmul(x, h[:, None], self.down(F.silu(u) * v))
+        a, b, g, c, d, h = (condition + self.offset).unbind(2)
+
+        def modulate(values, scale, shift):
+            # Broadcast each segment separately to keep modulation O(B*d).
+            if not prefix_len:
+                return torch.addcmul(shift, values, 1 + scale)
+            return torch.cat(
+                (
+                    torch.addcmul(shift[:, :1], values[:, :prefix_len], 1 + scale[:, :1]),
+                    torch.addcmul(shift[:, 1:], values[:, prefix_len:], 1 + scale[:, 1:]),
+                ),
+                1,
+            )
+
+        def residual(x, update, gate):
+            if not prefix_len:
+                return torch.addcmul(x, gate, update)
+            return torch.cat(
+                (
+                    torch.addcmul(x[:, :prefix_len], gate[:, :1], update[:, :prefix_len]),
+                    torch.addcmul(x[:, prefix_len:], gate[:, 1:], update[:, prefix_len:]),
+                ),
+                1,
+            )
+
+        attention = self.attn(modulate(self.norm1(x), b, a), valid, rope, reference_kv)
+        x = residual(x, attention, g)
+        u, v = self.up(modulate(self.norm2(x), d, c)).chunk(2, -1)
+        return residual(x, self.down(F.silu(u) * v), h)
 
 
 @dataclass
@@ -79,7 +108,7 @@ class Context:
         )
 
 
-def _motion_stats(xy, velocity, pen, mask):
+def _motion_stats(xy, velocity, pen, mask, *, r2=False, normalized=False):
     """Differentiable slant, aspect, lift rate and trajectory slope proxies."""
     span = xy.masked_fill(~mask[..., None], -torch.inf).amax(1) - xy.masked_fill(
         ~mask[..., None], torch.inf
@@ -89,6 +118,21 @@ def _motion_stats(xy, velocity, pen, mask):
     dx, dy = ((xy - mean[:, None]) * mask[..., None]).unbind(-1)
     slope = (dx * dy).sum(1) / dx.square().sum(1).clamp_min(0.01)
     vx, vy = velocity.unbind(-1)
+    if normalized:
+        # Fold reversed strokes onto the same axis and exclude pen-up jumps.
+        lift = pen[:, 1:] if r2 else pen[:, :-1]
+        draw = (1 - lift) * mask[:, 1:] * mask[:, :-1]
+        dx, dy = vx[:, 1:], vy[:, 1:]
+        weights = dy.abs() * draw
+        angle = torch.atan2(dx * dy.sign(), dy.abs() + 1e-5)
+        slant = (angle * weights).sum(1) / weights.sum(1).clamp_min(1e-3)
+        # Reference lift ratios use R1 spacing (0.05), independent of codec.
+        ink = (velocity[:, 1:].norm(dim=-1) * draw).sum(1)
+        lifts = (pen * mask).sum(1)
+        ratio = lifts / (lifts + ink / 0.05).clamp_min(1)
+        return torch.stack(
+            (slant * (12 / math.pi), span[:, 0] / span[:, 1].clamp_min(0.1), ratio, slope), -1
+        )
     slant = torch.atan2((vx * vy.sign() * mask).sum(1), (vy.abs() * mask).sum(1) + 1e-4)
     return torch.stack(
         (slant, span[:, 0] / span[:, 1].clamp_min(0.1), (pen * mask).sum(1) / count, slope), -1
@@ -105,6 +149,14 @@ class StrokeFlowIC(ConditionedGenerator):
         depth=8,
         heads=6,
         style_width=256,
+        style_dim=32,
+        bn_neck=False,
+        num_train_writers=0,
+        scale=24.0,
+        margin=0.25,
+        margin_warmup_steps=500,
+        writer_id_loss_weight=0.0,
+        supcon_loss_weight=0.0,
         text_dim=64,
         max_seq_len=1024,
         max_ref_len=512,
@@ -113,12 +165,17 @@ class StrokeFlowIC(ConditionedGenerator):
         step=0.10,
         pen_mode=None,
         lambda_p=None,
+        noise_eps=0.0,
+        aux_pen_bce=False,
+        pen_threshold=0.09,
         timestep_sampling=None,
         smooth_loss_weight=0.5,
         static_reference=False,
+        prefix_lm_mask=False,
         random_ref_window=True,
         text_drop_prob=0.10,
         style_drop_prob=0.10,
+        both_drop_prob=0.0,
         ref_text_drop_prob=0.30,
         cond_drop_prob=None,
         pos_loss_weight=0.1,
@@ -135,29 +192,48 @@ class StrokeFlowIC(ConditionedGenerator):
             alignment,
             stats=stats,
             step=step,
+            style_dim=style_dim,
+            bn_neck=bn_neck,
+            num_train_writers=num_train_writers,
+            scale=scale,
+            margin=margin,
+            margin_warmup_steps=margin_warmup_steps,
         )
         if pen_mode is None:
             pen_mode = "factorized" if self.absolute else "dequantize"
         if lambda_p is None:
-            lambda_p = 1.0 if self.absolute else 5.0
+            lambda_p = 3.0 if pen_mode == "joint_fm" else (1.0 if self.absolute else 5.0)
         if timestep_sampling is None:
             timestep_sampling = "logit_normal" if self.absolute else "uniform"
         if timestep_sampling not in ("logit_normal", "uniform"):
             raise ValueError("unknown timestep distribution")
         if cond_drop_prob is not None:
             text_drop_prob = style_drop_prob = cond_drop_prob
-        if not all(0 <= p <= 1 for p in (text_drop_prob, style_drop_prob, ref_text_drop_prob)):
+        if not all(
+            0 <= p <= 1
+            for p in (text_drop_prob, style_drop_prob, both_drop_prob, ref_text_drop_prob)
+        ):
             raise ValueError("invalid condition dropout")
+        self.both_drop_prob = both_drop_prob
         self.text_drop_prob, self.style_drop_prob = text_drop_prob, style_drop_prob
         self.timestep_sampling = timestep_sampling
         self.smooth_loss_weight = smooth_loss_weight
         self.random_ref_window = random_ref_window
         self.static_reference = static_reference
+        self.prefix_lm_mask = prefix_lm_mask and not static_reference
         if static_reference:
             self.ref_kv = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 2 * d))
             self.heads = heads
-        if pen_mode not in ("dequantize", "factorized") or max_ref_len < 1:
+        if pen_mode not in ("dequantize", "factorized", "joint_fm", "clean_bce") or max_ref_len < 1:
             raise ValueError("invalid pen mode or reference length")
+        if not 0 <= noise_eps < 1 or not 0 < pen_threshold < 1:
+            raise ValueError("invalid pen noise or threshold")
+        if writer_id_loss_weight and not num_train_writers:
+            raise ValueError("writer supervision requires num_train_writers")
+        self.writer_id_loss_weight = writer_id_loss_weight
+        self.supcon_loss_weight = supcon_loss_weight
+        self.noise_eps, self.pen_threshold = noise_eps, pen_threshold
+        self.aux_pen_bce = aux_pen_bce and pen_mode == "joint_fm"
         self.pen_mode, self.lambda_p = pen_mode, lambda_p
         self.max_ref_len = max_ref_len
         self.ref_text_drop_prob = ref_text_drop_prob
@@ -168,18 +244,20 @@ class StrokeFlowIC(ConditionedGenerator):
             self.seg_embed = nn.Embedding(2, d)
         self.pos_loss_weight, self.moment_loss_weight = pos_loss_weight, moment_loss_weight
         self.var_reg_weight, self.boundary_jitter = var_reg_weight, boundary_jitter
-        self.flow_dim = self.in_dim - int(pen_mode == "factorized")
+        self.flow_dim = self.in_dim - int(pen_mode in ("factorized", "clean_bce"))
         self.input = nn.Linear(self.in_dim + 1 + text_dim + (1 if alignment == "none" else 2), d)
         self.local = nn.Linear(style_width, d, bias=False)
         self.time_embed = nn.Sequential(nn.Linear(d, d), nn.SiLU(), nn.Linear(d, d))
-        self.style_proj = nn.Linear(32, d)
+        self.style_proj = nn.Linear(style_dim, d)
         self.modulate = nn.Linear(d, 6 * d)
         nn.init.zeros_(self.modulate.weight)
         nn.init.zeros_(self.modulate.bias)
         self.blocks = nn.ModuleList(Block(d, heads) for _ in range(depth))
         self.norm = nn.LayerNorm(d)
         self.velocity = nn.Linear(d, self.flow_dim)
-        self.pen = nn.Linear(d, 1) if pen_mode == "factorized" else None
+        self.pen = nn.Linear(d, 1) if self.flow_dim < self.in_dim or self.aux_pen_bce else None
+        if pen_mode == "clean_bce" or self.aux_pen_bce:
+            self.clean_pen = nn.Linear(self.flow_dim, d, bias=False)
         self.register_buffer("time_freq", 1000 * 10000 ** (-torch.arange(0, d, 2).float() / d))
         self.register_buffer(
             "rope_freq", 10000 ** (-torch.arange(0, d // heads, 2).float() / (d // heads))
@@ -209,7 +287,14 @@ class StrokeFlowIC(ConditionedGenerator):
         ctx = Context(prefix + self.local(features[:, :n]), valid, track, style)
         if dropout:
             drop_text, drop_style = torch.rand(2, len(style), device=self.device)
-            ctx = ctx.drop(drop_text < self.text_drop_prob, drop_style < self.style_drop_prob)
+            both = (
+                torch.rand(len(style), device=self.device) < self.both_drop_prob
+                if self.both_drop_prob
+                else False
+            )
+            ctx = ctx.drop(
+                (drop_text < self.text_drop_prob) | both, (drop_style < self.style_drop_prob) | both
+            )
         return ctx, dur_loss, moments
 
     def forward(self, x_t, t, ctx, mask):
@@ -240,18 +325,30 @@ class StrokeFlowIC(ConditionedGenerator):
             x = target
         else:
             x = torch.cat((prefix, target), 1)
-        times = t.reshape(-1, 1) * self.time_freq
+        times = t.reshape(-1, 1)
+        prefix_len = 0
+        if self.prefix_lm_mask:
+            prefix_len = prefix.size(1)
+            valid = prefix_attention_mask(ctx.valid, mask)
+            times = torch.cat((torch.ones_like(times), times), 1)
+        else:
+            valid = valid[:, None, None, :]
+        angles = times[..., None] * self.time_freq
         # Casting low-precision projection outputs back to float loses precision.
         with torch.autocast(x.device.type, enabled=False):
-            c = self.time_embed(torch.cat((times.cos(), times.sin()), -1))
-            c = c + self.style_proj(ctx.style.float())
-            modulation = self.modulate(F.silu(c)).reshape(len(x), 6, -1)
+            c = self.time_embed(torch.cat((angles.cos(), angles.sin()), -1))
+            c = c + self.style_proj(ctx.style.float())[:, None]
+            modulation = self.modulate(F.silu(c)).reshape(len(x), times.size(1), 6, -1)
         for block in self.blocks:
-            x = block(x, modulation, valid, rope, reference_kv)
+            x = block(x, modulation, valid, rope, reference_kv, prefix_len)
         with torch.autocast(x.device.type, enabled=False):
             hidden = self.norm(x[:, -mask.size(1) :].float())
+            velocity = self.velocity(hidden)
+            if self.pen_mode == "clean_bce" or self.aux_pen_bce:
+                clean = x_t + (1 - t.reshape(-1, 1, 1)) * velocity
+                hidden = hidden + self.clean_pen(clean)
             logits = None if self.pen is None else self.pen(hidden).squeeze(-1)
-            return self.velocity(hidden), logits
+            return velocity, logits
 
     def _flow_terms(self, error, x1, t, mask, pen):
         # v_blind = -xt/(1-t), so its residual is exactly -x1/(1-t).
@@ -290,18 +387,48 @@ class StrokeFlowIC(ConditionedGenerator):
         energy = (delta[:, 1:] - delta[:, :-1]).square().sum(-1)
         return (energy * pairs * t.squeeze(-1)).sum() / pairs.sum().clamp_min(1)
 
-    def loss(self, batch):
-        ctx, duration, moments = self.condition(batch, dropout=self.training)
+    def _flow_target(self, clean):
+        pen = clean[..., -1]
+        x1 = clean[..., : self.flow_dim].clone()
+        if self.flow_dim == self.in_dim:
+            eps = 0.3 if self.pen_mode == "dequantize" else self.noise_eps
+            x1[..., -1] = 2 * pen - 1
+            if eps:
+                x1[..., -1] += torch.empty_like(pen).uniform_(-eps, eps)
+        if self.representation == "r2_abs":
+            x1[..., 2:6] = x1[..., 2:6].masked_fill((pen > 0.5)[..., None], 0)
+        return x1
+
+    def _predicted_moments(self, batch, x, logits, *, normalized=False):
+        if self.pen_mode == "joint_fm":
+            prob = ((x[..., -1] + 1) / 2).clamp(0, 1)
+        else:
+            prob = (x[..., -1] if logits is None else logits).sigmoid()
+        if self.absolute:
+            xy = x[..., :2] * self.stats_std[:2] + self.stats_mean[:2]
+            progress = torch.arange(x.size(1), device=x.device) + batch.target_start
+            width = (batch.text != 0).sum(1, keepdim=True) * self.w_bar
+            xy[..., 0] += progress * width / (batch.full_lengths - 1).clamp_min(1)
+            velocity = torch.diff(xy, dim=1, prepend=xy[:, :1])
+        else:
+            velocity = x[..., :2]
+            xy = (velocity * batch.mask[..., None]).cumsum(1)
+        return _motion_stats(
+            xy,
+            velocity,
+            prob,
+            batch.mask,
+            r2=self.representation.startswith("r2"),
+            normalized=normalized,
+        )
+
+    def loss(self, batch, *, step=0):
+        reference = self.style_encoder(batch.ref, batch.ref_mask)
+        ctx, duration, moments = self.condition(batch, dropout=self.training, reference=reference)
         mask = batch.mask
         clean = batch.target
         pen = clean[..., -1]
-        x1 = clean[..., : self.flow_dim]
-        if self.pen is None:
-            x1 = x1.clone()
-            x1[..., -1] = 2 * pen - 1 + torch.empty_like(pen).uniform_(-0.3, 0.3)
-        if self.representation == "r2_abs":
-            x1 = x1.clone()
-            x1[..., 2:6] = x1[..., 2:6].masked_fill((pen > 0.5)[..., None], 0)
+        x1 = self._flow_target(clean)
         shape = (len(x1), 1, 1)
         t = (
             torch.randn(shape, device=self.device).sigmoid()
@@ -320,13 +447,16 @@ class StrokeFlowIC(ConditionedGenerator):
 
         error, predicted, logits = estimate()
         terms = self._flow_terms(error, x1, t, mask, pen)
-        pen_loss = mean(
-            error[..., -1].square()
-            if logits is None
-            else F.binary_cross_entropy_with_logits(logits, pen, reduction="none")
-        )
+        if logits is not None:
+            bce = F.binary_cross_entropy_with_logits(logits, pen, reduction="none")
+            if self.pen_mode != "factorized":
+                bce = bce * t.squeeze(-1).square()
+        pen_loss = mean(error[..., -1].square() if self.flow_dim == self.in_dim else bce)
         terms.update(pen=pen_loss, duration=duration)
         loss = terms["flow"] + self.lambda_p * pen_loss + duration
+        if self.aux_pen_bce:
+            terms["aux_pen_bce"] = mean(bce)
+            loss = loss + terms["aux_pen_bce"]
         if self.absolute:
             terms["smooth"] = self._smoothness(predicted, clean, t, mask, pen)
             loss = loss + self.smooth_loss_weight * terms["smooth"]
@@ -337,35 +467,74 @@ class StrokeFlowIC(ConditionedGenerator):
                 * F.smooth_l1_loss(drift, torch.zeros_like(drift), reduction="none").mean(-1)
             )
             loss = loss + self.pos_loss_weight * terms["position"]
+        if self.training and batch.writer_ids is not None:
+            style = reference[0]
+            labels = batch.writer_ids
+            if self.style_encoder.classifier is not None:
+                scores = self.style_encoder.arcface_logits(style, labels, step)
+                terms["writer_id"] = F.cross_entropy(scores, labels)
+                with torch.no_grad():
+                    top = self.style_encoder.arcface_logits(style).argmax(1)
+                    terms["style_train_top1"] = (top == labels).float().mean()
+                loss = loss + self.writer_id_loss_weight * terms["writer_id"]
+            if self.supcon_loss_weight:
+                # Pair sampling already holds out this same-writer word. Its
+                # embedding participates only in the contrastive objective.
+                other = self.style_encoder(clean, mask)[0]
+                terms["supcon"] = supcon_loss(style, other, labels)
+                loss = loss + self.supcon_loss_weight * terms["supcon"]
         if self.moment_loss_weight:
-            terms["moment"] = F.smooth_l1_loss(moments, batch.moments)
+            target = batch.moments
+            if self.pen_mode in ("joint_fm", "clean_bce") or self.style_encoder.bn_neck:
+                target = target / target.new_tensor([15, 1, 1, 1])
+                motion = self._predicted_moments(batch, predicted, logits, normalized=True)
+                penalty = F.smooth_l1_loss(motion, target, reduction="none")
+                terms["moment_x1"] = (t.squeeze(-1) * penalty).mean()
+                loss = loss + self.moment_loss_weight * terms["moment_x1"]
+            terms["moment"] = F.smooth_l1_loss(moments, target)
             loss = loss + self.moment_loss_weight * terms["moment"]
         if self.var_reg_weight:
-
-            def stats(x, p):
-                prob = (x[..., -1] if p is None else p).sigmoid()
-                if self.absolute:
-                    xy = x[..., :2] * self.stats_std[:2] + self.stats_mean[:2]
-                    progress = torch.arange(x.size(1), device=x.device) + batch.target_start
-                    width = (batch.text != 0).sum(1, keepdim=True) * self.w_bar
-                    xy[..., 0] += progress * width / (batch.full_lengths - 1).clamp_min(1)
-                    velocity = torch.diff(xy, dim=1, prepend=xy[:, :1])
-                else:
-                    velocity = x[..., :2]
-                    xy = (velocity * mask[..., None]).cumsum(1)
-                return _motion_stats(xy, velocity, prob, mask)
-
             _, second, pen2 = estimate()
-            variance = (stats(predicted, logits) - stats(second, pen2)).square() / 4
+            first_stats = self._predicted_moments(batch, predicted, logits)
+            variance = (first_stats - self._predicted_moments(batch, second, pen2)).square() / 4
             scale = variance.new_tensor([math.pi / 180, 1, 1, 1])
             terms["variance"] = F.l1_loss(variance, batch.real_variance * scale.square())
             loss = loss + self.var_reg_weight * terms["variance"]
         return dict(loss=loss, **terms)
 
-    def _sample_tokens(
+    def _draws(self, batch, reference, texts, **options):
+        if len(texts) == 1 or not self.absolute or self.pen_mode not in ("joint_fm", "clean_bce"):
+            yield from super()._draws(batch, reference, texts, **options)
+            return
+        # Absolute models reserve a fixed prompt window. Batch the ODE across
+        # a writer's queries while keeping the same noise draws as single calls.
+        ctx, _, _ = self.condition(batch, reference=reference)
+        tracks, starts = [ctx.track[0]], [batch.char_starts[0]]
+        for text in texts[1:]:
+            batch.text = torch.tensor([self.vocab.encode(text)], device=self.device)
+            track, _ = self.target_track(batch, ctx.style)
+            tracks.append(track[0])
+            starts.append(batch.char_starts[0])
+        b = len(tracks)
+        ctx = Context(
+            ctx.prefix.expand(b, -1, -1),
+            ctx.valid.expand(b, -1),
+            self._pad(tracks),
+            ctx.style.expand(b, -1),
+        )
+        lengths = [len(track) for track in tracks]
+        tokens = self._integrate(ctx, lengths, **options)
+        for row, length, start in zip(tokens, lengths, starts, strict=True):
+            yield row[:length], start
+
+    def _sample_tokens(self, batch, reference, **options):
+        ctx, _, _ = self.condition(batch, reference=reference)
+        return self._integrate(ctx, [ctx.track.size(1)], **options)[0]
+
+    def _integrate(
         self,
-        batch,
-        reference,
+        ctx,
+        lengths,
         *,
         nfe=12,
         solver="midpoint",
@@ -373,16 +542,17 @@ class StrokeFlowIC(ConditionedGenerator):
         cfg_text=None,
         cfg_style=None,
     ):
-        """Integrate with exactly nfe guided evaluations (Euler for an odd last step)."""
+        """Use nfe ODE evaluations, plus one clean classifier call for clean_bce."""
         if nfe < 1 or solver not in ("euler", "midpoint"):
             raise ValueError("invalid ODE solver or evaluation budget")
-        ctx, _, _ = self.condition(batch, reference=reference)
-        mask = torch.ones(ctx.track.shape[:2], device=self.device, dtype=torch.bool)
-        x = torch.randn(1, mask.size(1), self.flow_dim, device=self.device)
+        positions = torch.arange(ctx.track.size(1), device=self.device)
+        mask = positions[None] < torch.tensor(lengths, device=self.device)[:, None]
+        x = self._pad([torch.randn(n, self.flow_dim, device=self.device) for n in lengths])
         if cfg_scale is None:
             cfg_scale = 1.0 if self.absolute else 1.5
         text = cfg_scale if cfg_text is None else cfg_text
         style = cfg_scale if cfg_style is None else cfg_style
+        branches = [ctx]
         if text != 1 or style != 1:
             drop = mask[:, 0]
             branches = [ctx.drop(drop, drop)]
@@ -390,17 +560,19 @@ class StrokeFlowIC(ConditionedGenerator):
                 branches.append(ctx.drop(~drop, drop))
             branches.append(ctx)
             ctx = Context(*(torch.cat([getattr(c, k) for c in branches]) for k in vars(ctx)))
-            mask = mask.expand(len(branches), -1)
+            mask = mask.repeat(len(branches), 1)
 
         def field(state, time):
             t = state.new_full((len(mask),), time)
-            v, p = self(state.expand(len(mask), -1, -1), t, ctx, mask)
+            inputs = torch.cat([state] * len(branches)) if len(branches) > 1 else state
+            v, p = self(inputs, t, ctx, mask)
 
             def guide(y):
-                if y is None or len(y) == 1:
+                if y is None or len(branches) == 1:
                     return y
                 if text == style:
-                    return y[:1] + text * (y[1:] - y[:1])
+                    empty, both = y.chunk(2)
+                    return empty + text * (both - empty)
                 empty, content, both = y.chunk(3)
                 return empty + text * (content - empty) + style * (both - content)
 
@@ -414,7 +586,11 @@ class StrokeFlowIC(ConditionedGenerator):
                 v, p = field(x + v / nfe, (i + 1) / nfe)
             x = x + v * (steps / nfe)
             i += steps
-        if p is not None:
-            x = torch.cat([x, p[..., None]], -1)
-        x[..., -1] = (x[..., -1] > 0).float()
-        return x[0]
+        if self.pen_mode == "clean_bce":
+            _, p = field(x, 1.0)
+            x = torch.cat([x, (p.sigmoid() > self.pen_threshold)[..., None]], -1)
+        elif self.pen_mode == "factorized":
+            x = torch.cat([x, (p > 0)[..., None]], -1)
+        else:
+            x[..., -1] = (x[..., -1] > 0).float()
+        return x

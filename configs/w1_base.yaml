@@ -1,0 +1,50 @@
+exp_id: w1_base
+model: strokeflow_ic
+cache_dir: data/processed/cache
+model_args:
+  representation: r2_abs
+  d: 384
+  depth: 8
+  heads: 6
+  style_width: 256
+  style_dim: 128
+  bn_neck: true
+  num_train_writers: 135
+  scale: 24.0
+  margin: 0.25
+  margin_warmup_steps: 500
+  writer_id_loss_weight: 0.5
+  supcon_loss_weight: 0.2
+  moment_loss_weight: 0.3
+  static_reference: false
+  prefix_lm_mask: true
+  max_ref_len: 384
+  max_seq_len: 640
+  pen_mode: joint_fm
+  lambda_p: 3.0
+  noise_eps: 0.0
+  aux_pen_bce: true
+  timestep_sampling: uniform
+  text_drop_prob: 0.10
+  style_drop_prob: 0.10
+  both_drop_prob: 0.05
+  ref_text_drop_prob: 0.30
+  smooth_loss_weight: 0.5
+sampling:
+  nfe: 40
+  solver: euler
+  cfg_text: 1.5
+  cfg_style: 1.0
+  decode_guardrails: false
+cfg_sweep: [[1.5, 1.0], [1.5, 2.0], [1.5, 3.0]]
+batch_size: 64
+micro_batch_size: 64
+max_steps: 8000
+lr: 0.0005
+warmup_steps: 200
+audit_every: 500
+train_k: 5
+eval_k: 5
+max_targets_per_writer: 15
+character_dropout: false
+amp_bf16: true

@@ -48,6 +48,10 @@ def parse_args(argv=None):
     parser.add_argument("--eval-dir")
     parser.add_argument("--cache-dir")
     parser.add_argument("--output-root")
+    parser.add_argument("--init-checkpoint")
+    parser.add_argument("--eval-only", action="store_true", default=None)
+    parser.add_argument("--kill-step", type=int)
+    parser.add_argument("--min-style-top1", type=float)
     parser.add_argument("--amp-bf16", action=argparse.BooleanOptionalAction)
     parser.add_argument("--eval-nfe", dest="nfe", type=int)
     parser.add_argument("--cfg-text", "--eval-cfg-text", type=float)
@@ -82,6 +86,8 @@ def parse_args(argv=None):
         data_dir="data/processed/brush",
         eval_dir="checkpoints/eval",
         no_ledger=False,
+        eval_only=False,
+        min_style_top1=0.85,
         character_dropout=not (args["cache_dir"] or config.get("cache_dir")),
         pretrain_synthetic_steps=0,
         pretrain_synthetic_writers=5000,
@@ -91,6 +97,12 @@ def parse_args(argv=None):
     name = cfg["exp_id"]
     if not valid_exp_id(name):
         parser.error("invalid or reserved experiment ID")
+    if cfg["eval_only"] and not cfg.get("init_checkpoint"):
+        parser.error("--eval-only requires --init-checkpoint")
+    if not 0 <= cfg["min_style_top1"] <= 1:
+        parser.error("min_style_top1 must be between 0 and 1")
+    if cfg.get("kill_step") and not cfg.get("model_args", {}).get("num_train_writers"):
+        parser.error("kill_step requires a writer classifier")
     for key in (
         "max_steps",
         "eval_k",
@@ -103,6 +115,7 @@ def parse_args(argv=None):
         "log_every",
         "budget_minutes",
         "pretrain_synthetic_writers",
+        "kill_step",
     ):
         if key in cfg and cfg[key] <= 0:
             parser.error(f"{key} must be positive")
@@ -119,7 +132,7 @@ def parse_args(argv=None):
         for pair in cfg["cfg_sweep"]:
             if len(pair) != 2 or not all(math.isfinite(x) for x in pair):
                 parser.error("cfg_sweep expects pairs of finite text and style scales")
-    if "max_steps" not in cfg and "budget_minutes" not in cfg:
+    if not cfg["eval_only"] and "max_steps" not in cfg and "budget_minutes" not in cfg:
         parser.error("provide a training budget or --max-steps")
     return cfg
 
@@ -325,6 +338,8 @@ def train(model, pairs, cfg, *, audit=None, on_log=None, pretrain_pairs=None):
     prepare = model.prepare_cached_batch if cfg.get("cache_dir") else model.prepare_batch
     started = timestamp(device)
     step = 0
+    brush_indices = model.writer_indices
+    classifier = model.style_encoder.classifier
     with ThreadPoolExecutor(max_workers=1) as pool:
         for synthetic in (True, False):
             if synthetic and not pre_steps:
@@ -332,6 +347,12 @@ def train(model, pairs, cfg, *, audit=None, on_log=None, pretrain_pairs=None):
             minutes = pre_minutes if synthetic else (total_minutes or 0) - pre_minutes
             steps = pre_steps if synthetic else (limit - step if limit else None)
             phase = "synthetic" if synthetic else "brush"
+            if pre_steps and classifier is not None:
+                # Synthetic IDs have no correspondence to the frozen BRUSH IDs.
+                model.writer_indices = {} if synthetic else brush_indices
+                if not synthetic:
+                    classifier.reset_parameters()
+                    optimizer.state.pop(classifier.weight, None)
             source = pretrain_pairs if synthetic and pretrain_pairs is not None else pairs
             start = timestamp(device)
             i = 0
@@ -346,7 +367,10 @@ def train(model, pairs, cfg, *, audit=None, on_log=None, pretrain_pairs=None):
                     for param_group in optimizer.param_groups:
                         param_group["lr"] = cosine_lr(cfg["lr"], step, limit, cfg["warmup_steps"])
                 optimizer.zero_grad(set_to_none=True)
-                log_step = i == 0 or (i + 1) % cfg["log_every"] == 0 or i + 1 == steps
+                check_style = step + 1 == cfg.get("kill_step")
+                log_step = (
+                    check_style or i == 0 or (i + 1) % cfg["log_every"] == 0 or i + 1 == steps
+                )
                 logs = defaultdict(float)
                 micro_groups = [
                     [source.draw(synthetic, progress) for _ in range(min(micro, size - off))]
@@ -359,7 +383,11 @@ def train(model, pairs, cfg, *, audit=None, on_log=None, pretrain_pairs=None):
                         next_fut = pool.submit(prepare, micro_groups[idx + 1])
                     n = len(group)
                     with autocast(device, cfg.get("amp_bf16", True), mps_dtype=mps_dtype):
-                        terms = model.loss(batch)
+                        terms = (
+                            model.loss(batch, step=i)
+                            if classifier is not None
+                            else model.loss(batch)
+                        )
                     (terms["loss"] * (n / size)).backward()
                     if log_step:
                         for key, value in terms.items():
@@ -385,6 +413,11 @@ def train(model, pairs, cfg, *, audit=None, on_log=None, pretrain_pairs=None):
                         ),
                         flush=True,
                     )
+                    if check_style and values["style_train_top1"] < cfg["min_style_top1"]:
+                        raise RuntimeError(
+                            f"style kill rule at step {step}: style_train_top1="
+                            f"{values['style_train_top1']:.4f} < {cfg['min_style_top1']:.4f}"
+                        )
                 if audit and cfg.get("audit_every") and step % cfg["audit_every"] == 0:
                     # Evaluation re-seeds sampling. Preserve the training noise/window stream.
                     devices = [] if device == "cpu" else [0]
@@ -509,6 +542,27 @@ def plot_curve(curve, output):
     fig.savefig(output / "adaptation_curve.png", dpi=160)
 
 
+def load_initial_weights(model, cfg):
+    """Warm-start the generator only, retaining this run's evaluation settings."""
+    saved = torch.load(cfg["init_checkpoint"], map_location="cpu", weights_only=True)
+    if saved["split_hash"] != cfg["split_hash"]:
+        raise ValueError("checkpoint split hash mismatch")
+    if saved["tokens"] != model.vocab.tokens:
+        raise ValueError("checkpoint vocabulary mismatch")
+    source = saved.get("config", {})
+    if source.get("model", cfg["model"]) != cfg["model"]:
+        raise ValueError("checkpoint generator mismatch")
+    args = source.get("model_args", {})
+    if args.get("representation", model.representation) != model.representation:
+        raise ValueError("checkpoint representation mismatch")
+    state = saved["state_dict"]
+    if model.absolute:
+        for key in ("stats_mean", "stats_std", "w_bar"):
+            if not torch.allclose(state[key], getattr(model, key).cpu()):
+                raise ValueError("checkpoint normalization mismatch")
+    model.load_state_dict(state, strict=True)
+
+
 def main():
     cfg = parse_args()
     exp_id = cfg["exp_id"]
@@ -519,7 +573,7 @@ def main():
     ledger = root / "experiments/ledger.jsonl"
     if (
         output.exists()
-        or checkpoint.exists()
+        or (not cfg["eval_only"] and checkpoint.exists())
         or (
             ledger.exists()
             and any(
@@ -543,20 +597,15 @@ def main():
     if dataset is not None:
         options["stats"] = dataset.stats
     model = generator(vocab, **options).to(cfg["device"])
+    model.writer_indices = {writer: i for i, writer in enumerate(splits["train"])}
+    if cfg.get("init_checkpoint"):
+        load_initial_weights(model, cfg)
     print(
         f"{generator.__name__} parameters = {sum(p.numel() for p in model.parameters()):,}",
         flush=True,
     )
-    pretrain_pairs = None
-    if dataset is None:
-        pairs = TrainingPairs(train_data, cfg)
-    else:
-        pairs = CachedPairs(dataset, splits, cfg, model.max_target_len)
-        if cfg["pretrain_synthetic_steps"] and cfg.get("max_steps", 2) > 1:
-            pretrain_pairs = synthetic_pairs(train_data, dataset, cfg, model.max_target_len)
     score_arm = partial(score, model, cache=dataset)
     output.mkdir(parents=True)
-    checkpoint.mkdir(parents=True)
     snapshot = output / "config.yaml"
     snapshot.write_text(yaml.safe_dump(cfg, sort_keys=True))
 
@@ -565,17 +614,27 @@ def main():
         metrics = score_arm(subset, evaluators, cfg, False, 0, output / f"audit_{step:06d}.png")
         write_json(output / f"audit_{step:06d}.json", metrics)
 
-    steps, train_time = train(model, pairs, cfg, audit=audit, pretrain_pairs=pretrain_pairs)
-    torch.save(
-        dict(
-            state_dict=model.state_dict(),
-            tokens=vocab.tokens,
-            config=cfg,
-            steps=steps,
-            split_hash=splits["split_hash"],
-        ),
-        checkpoint / "model.pt",
-    )
+    train_time = 0.0
+    if not cfg["eval_only"]:
+        pretrain_pairs = None
+        if dataset is None:
+            pairs = TrainingPairs(train_data, cfg)
+        else:
+            pairs = CachedPairs(dataset, splits, cfg, model.max_target_len)
+            if cfg["pretrain_synthetic_steps"] and cfg.get("max_steps", 2) > 1:
+                pretrain_pairs = synthetic_pairs(train_data, dataset, cfg, model.max_target_len)
+        checkpoint.mkdir(parents=True)
+        steps, train_time = train(model, pairs, cfg, audit=audit, pretrain_pairs=pretrain_pairs)
+        torch.save(
+            dict(
+                state_dict=model.state_dict(),
+                tokens=vocab.tokens,
+                config=cfg,
+                steps=steps,
+                split_hash=splits["split_hash"],
+            ),
+            checkpoint / "model.pt",
+        )
     grid = output / "audit_grid.png"
     if cfg.get("sweep_k"):
         curve = []

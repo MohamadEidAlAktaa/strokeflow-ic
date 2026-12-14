@@ -116,6 +116,17 @@ def evaluate(cases, references, htr, writer, batch_size=32, *, audit_indices=())
     metrics = legibility_metrics(predictions, [s.text for s in real], [seen[w] for w in writers])
     metrics.update(style_metrics(queries, writers, refs, ref_writers))
     gen_m, real_m = [np.stack([moment_vector(s) for s in data]) for data in (generated, real)]
+    # Keep the legacy geometry-array comparison schema. Generator runs supply
+    # canonical samples, with native token decisions recorded before decoding.
+    if all(isinstance(s, CanonicalStrokeSample) for s in generated):
+        metrics["lift_rate_gen"] = float(gen_m[:, MOMENTS.index("pen_lift_ratio")].mean())
+        if all("lift_rate_raw" in s.meta for s in generated):
+            raw = float(np.mean([s.meta["lift_rate_raw"] for s in generated]))
+            metrics.update(
+                lift_rate_raw=raw,
+                decode_guardrails=int(any(s.meta.get("decode_guardrails") for s in generated)),
+            )
+            metrics["lift_rate@x1"] = raw
     errors = np.abs(gen_m - real_m).mean(0)
     for name, value in zip(("slant", "aspect", "lift_ratio", "baseline"), errors):
         metrics[f"moment_err_{name}"] = float(value)

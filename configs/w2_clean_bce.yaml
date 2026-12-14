@@ -1,0 +1,6 @@
+extends: w1_base.yaml
+exp_id: w2_clean_bce
+model_args:
+  pen_mode: clean_bce
+  pen_threshold: 0.09
+  aux_pen_bce: false

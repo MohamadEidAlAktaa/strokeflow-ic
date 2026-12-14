@@ -23,6 +23,8 @@ COLUMNS = (
     "unseen_to_seen_cer_ratio",
     "writer_top1",
     "writer_cos_sim",
+    "lift_rate_gen",
+    "lift_rate_raw",
     "moment_err_baseline",
     "train_time_s",
 )
@@ -89,7 +91,17 @@ def sync_data():
     min_containers=0,
     single_use_containers=True,
 )
-def run_experiment_remote(config, exp_id, max_steps, max_targets_per_writer, split):
+def run_experiment_remote(
+    config,
+    exp_id,
+    max_steps,
+    max_targets_per_writer,
+    split,
+    init_checkpoint=None,
+    eval_only=False,
+    kill_step=None,
+    min_style_top1=None,
+):
     """Persist the full run and send only the comparison artifacts back to the caller."""
     from handwriting.experiment import read_config, valid_exp_id
 
@@ -127,6 +139,14 @@ def run_experiment_remote(config, exp_id, max_steps, max_targets_per_writer, spl
         command.extend(["--cache-dir", str(MOUNT / INPUTS[1])])
     if max_steps is not None:
         command.extend(["--max-steps", str(max_steps)])
+    if init_checkpoint:
+        command.extend(["--init-checkpoint", init_checkpoint])
+    if eval_only:
+        command.append("--eval-only")
+    if kill_step is not None:
+        command.extend(["--kill-step", str(kill_step)])
+    if min_style_top1 is not None:
+        command.extend(["--min-style-top1", str(min_style_top1)])
     subprocess.run(command, cwd=ROOT, check=True)
     vol.commit()
     output = root / "outputs" / exp_id
@@ -200,6 +220,10 @@ def main(
     split: Literal["val", "test"] = "val",
     exp_suffix: str = "",
     append_ledger: bool = True,
+    init_checkpoint: str = "",
+    eval_only: bool = False,
+    kill_step: int | None = None,
+    min_style_top1: float | None = None,
 ):
     if sync_only:
         if skip_sync:
@@ -232,6 +256,16 @@ def main(
         if path.suffix != ".yaml" or not path.is_relative_to(ROOT / "configs"):
             raise ValueError(f"expected a YAML path under configs/: {item}")
         cfg = read_config(path)
+        if init_checkpoint:
+            cfg["init_checkpoint"] = init_checkpoint
+        if eval_only:
+            cfg["eval_only"] = True
+        if cfg.get("eval_only") and not cfg.get("init_checkpoint"):
+            raise ValueError("--eval-only requires --init-checkpoint")
+        if kill_step is not None:
+            cfg["kill_step"] = kill_step
+        if min_style_top1 is not None:
+            cfg["min_style_top1"] = min_style_top1
         exp_id = cfg["exp_id"] + exp_suffix
         if not valid_exp_id(exp_id):
             raise ValueError("invalid or reserved experiment ID")
@@ -239,7 +273,17 @@ def main(
             raise ValueError(f"duplicate experiment {exp_id}, choose a new --exp-suffix")
         taken.add(exp_id)
         jobs.append(
-            (path.relative_to(ROOT).as_posix(), exp_id, max_steps, max_targets_per_writer, split)
+            (
+                path.relative_to(ROOT).as_posix(),
+                exp_id,
+                max_steps,
+                max_targets_per_writer,
+                split,
+                cfg.get("init_checkpoint"),
+                cfg.get("eval_only", False),
+                kill_step,
+                min_style_top1,
+            )
         )
         expected[exp_id] = dict(
             cfg,
