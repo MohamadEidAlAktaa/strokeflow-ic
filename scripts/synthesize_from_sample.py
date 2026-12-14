@@ -41,6 +41,8 @@ def parse_args(argv=None):
     parser.add_argument("--solver", choices=("euler", "midpoint", "heun"))
     parser.add_argument("--cfg-text", type=float)
     parser.add_argument("--cfg-style", type=float)
+    parser.add_argument("--style-cfg-interval", type=float, nargs=2, metavar=("LO", "HI"))
+    parser.add_argument("--no-style-cfg-interval", action="store_true")
     parser.add_argument("--pen-threshold", type=float)
     args = parser.parse_args(argv)
     if (
@@ -140,6 +142,10 @@ def main(argv=None):
     for key in ("nfe", "solver", "cfg_text", "cfg_style", "pen_threshold"):
         if getattr(args, key) is not None:
             sampling[key] = getattr(args, key)
+    if args.no_style_cfg_interval:
+        sampling["style_cfg_interval"] = None
+    elif args.style_cfg_interval is not None:
+        sampling["style_cfg_interval"] = tuple(args.style_cfg_interval)
     texts = [
         line
         for paragraph in args.target_text.splitlines()

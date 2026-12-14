@@ -89,8 +89,15 @@ def skeleton_strokes(mask):
         if not skeleton.any():
             skeleton[np.unravel_index(np.argmax(distance), distance.shape)] = 1
         for path in _trace(skeleton):
-            y, x = np.array(path).T
-            width = np.maximum(0.5, distance[y, x] - 0.35)
+            y, x = np.array(path, dtype=float).T
+            width = np.maximum(0.5, distance[y.astype(int), x.astype(int)] - 0.35)
+            if len(x) >= 5:
+                # Suppress 1-px integer staircasing while keeping endpoints pinned.
+                xs = ndi.gaussian_filter1d(x, sigma=2.0, mode="nearest")
+                ys = ndi.gaussian_filter1d(y, sigma=2.0, mode="nearest")
+                xs[0], xs[-1] = x[0], x[-1]
+                ys[0], ys[-1] = y[0], y[-1]
+                x, y = xs, ys
             yield np.column_stack([x + box[1].start - 1, y + box[0].start - 1, width])
 
 
