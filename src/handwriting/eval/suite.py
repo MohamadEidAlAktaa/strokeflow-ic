@@ -15,13 +15,17 @@ from ..repr.metrics import MOMENTS as MOMENTS, moment_vector
 from ..repr.r1_arclength import encode_r1
 from ..schema import CanonicalStrokeSample
 from .online_htr import _edit_counts, compute_cer
-from .writer_id import writer_cosine_sim, writer_top1_top5, writer_verification_eer
+from .writer_id import ranked_hits, writer_verification_eer
 
 
 def legibility_metrics(predictions, texts, seen_sets):
     counts = np.zeros((2, 2), dtype=np.int64)
     for pred, text, seen in zip(predictions, texts, seen_sets, strict=True):
         counts += _edit_counts(pred, text, seen)
+    return _cer_metrics(counts)
+
+
+def _cer_metrics(counts):
     seen, unseen = counts[:, 0] / np.maximum(1, counts[:, 1])
     return dict(
         cer_overall=float(counts[:, 0].sum() / max(1, counts[:, 1].sum())),
@@ -32,16 +36,65 @@ def legibility_metrics(predictions, texts, seen_sets):
 
 
 def style_metrics(queries, writers, refs, ref_writers):
-    top1, top5 = writer_top1_top5(queries, writers, refs, ref_writers)
-    metrics = dict(writer_top1=top1, writer_top5=top5)
+    return _style_scores(queries, writers, refs, ref_writers)[0]
+
+
+def _style_scores(queries, writers, refs, ref_writers):
+    hits = ranked_hits(queries, writers, refs, ref_writers)
+    metrics = dict(
+        writer_top1=float(hits[:, 0].mean()), writer_top5=float(hits[:, :5].any(1).mean())
+    )
     if len(set(ref_writers)) > 1:
         metrics["writer_eer"] = writer_verification_eer(queries, writers, refs, ref_writers)
     gallery = defaultdict(list)
     for writer, ref in zip(ref_writers, refs, strict=True):
         gallery[writer].append(ref)
     means = {writer: torch.stack(values).mean(0) for writer, values in gallery.items()}
-    metrics["writer_cos_sim"] = writer_cosine_sim(queries, torch.stack([means[w] for w in writers]))
-    return metrics
+    cosine = (
+        torch.nn.functional.cosine_similarity(
+            queries.float(), torch.stack([means[w] for w in writers]).float()
+        )
+        .detach()
+        .cpu()
+    )
+    metrics["writer_cos_sim"] = float(cosine.mean())
+    return metrics, hits[:, 0], cosine.numpy()
+
+
+def writer_bootstrap_cis(writers, edit_counts, top1, cosine, slant_errors, *, n_boot=1000, seed=42):
+    """Resample whole writers, preserving the fixed gallery and metric denominators.
+
+    Each query supplies a (seen/unseen, errors/support) table and three scores.
+    Pool counts before division so CER remains character-weighted.
+    """
+    if not len(writers) or n_boot < 1:
+        raise ValueError("expected writers and a positive bootstrap count")
+    ids, index = np.unique(writers, return_inverse=True)
+    counts = np.asarray(edit_counts)
+    values = np.column_stack(
+        (counts.sum(1), counts[:, 1], top1, cosine, slant_errors, np.ones(len(writers)))
+    )
+    totals = np.zeros((len(ids), values.shape[1]))
+    np.add.at(totals, index, values)
+    draws = np.random.default_rng(seed).integers(len(ids), size=(n_boot, len(ids)))
+    samples = totals[draws].sum(1)
+    errors, chars, unseen_errors, unseen_chars, hits, cos, slant, queries = samples.T
+    ratios = np.column_stack(
+        (
+            errors / np.maximum(1, chars),
+            unseen_errors / np.maximum(1, unseen_chars),
+            hits / queries,
+            cos / queries,
+            slant / queries,
+        )
+    )
+    bounds = np.percentile(ratios, [2.5, 97.5], axis=0)
+    keys = ("cer_overall", "cer_unseen", "writer_top1", "writer_cos_sim", "moment_err_slant")
+    return {
+        f"{key}_ci_{side}": float(value)
+        for side, row in zip(("lo", "hi"), bounds)
+        for key, value in zip(keys, row)
+    }
 
 
 @dataclass
@@ -60,15 +113,16 @@ def r1_batch(samples, device):
 
 @torch.inference_mode()
 def predict_batchwise(samples, writer, htr, batch_size):
-    device = next(writer.parameters()).device
+    device = next((writer if writer is not None else htr).parameters()).device
     embeddings, predictions = [], []
     for i in range(0, len(samples), batch_size):
         x, lengths = r1_batch(samples[i : i + batch_size], device)
-        embeddings.append(writer(x, lengths)[0].cpu())
+        if writer is not None:
+            embeddings.append(writer(x, lengths)[0].cpu())
         if htr is not None:
             logits, sizes = htr(x.to(next(htr.parameters()).device), lengths)
             predictions.extend(htr.decode_greedy(logits, sizes))
-    return torch.cat(embeddings), predictions
+    return torch.cat(embeddings) if embeddings else None, predictions
 
 
 def _diversity(groups, generated, real):
@@ -82,7 +136,9 @@ def _diversity(groups, generated, real):
     return float((variances[0, valid] / variances[1, valid]).mean()) if valid.any() else 0.0
 
 
-def evaluate(cases, references, htr, writer, batch_size=32, *, audit_indices=()):
+def evaluate(
+    cases, references, htr, writer, batch_size=32, *, audit_indices=(), oracle_samples=None
+):
     """Evaluate one fixed reference set per writer, using only online models.
 
     With nonempty audit_indices also return per-case CER and style cosine
@@ -110,15 +166,37 @@ def evaluate(cases, references, htr, writer, batch_size=32, *, audit_indices=())
     try:
         refs, _ = predict_batchwise(references, writer, None, batch_size)
         queries, predictions = predict_batchwise(generated, writer, htr, batch_size)
+        if oracle_samples is not None:
+            _, oracle_preds = predict_batchwise(oracle_samples, None, htr, batch_size)
     finally:
         writer.train(modes[0])
         htr.train(modes[1])
-    metrics = legibility_metrics(predictions, [s.text for s in real], [seen[w] for w in writers])
-    metrics.update(style_metrics(queries, writers, refs, ref_writers))
+    counts = np.stack(
+        [
+            _edit_counts(pred, s.text, seen[s.writer_id])
+            for pred, s in zip(predictions, real, strict=True)
+        ]
+    )
+    metrics = _cer_metrics(counts.sum(0))
+    style, hits, cosine = _style_scores(queries, writers, refs, ref_writers)
+    metrics.update(style)
     gen_m, real_m = [np.stack([moment_vector(s) for s in data]) for data in (generated, real)]
+    if oracle_samples is not None:
+        metrics["oracle_dur_cer_overall"] = legibility_metrics(
+            oracle_preds, [s.text for s in real], [seen[w] for w in writers]
+        )["cer_overall"]
+        slants = defaultdict(list)
+        for ref in references:
+            slants[ref.writer_id].append(moment_vector(ref)[0])
+        metrics["real_gt_slant_err"] = float(
+            np.mean([np.abs(row[0] - slants[w]).mean() for row, w in zip(real_m, writers)])
+        )
     # Keep the legacy geometry-array comparison schema. Generator runs supply
     # canonical samples, with native token decisions recorded before decoding.
     if all(isinstance(s, CanonicalStrokeSample) for s in generated):
+        metrics.update(
+            writer_bootstrap_cis(writers, counts, hits, cosine, np.abs(gen_m[:, 0] - real_m[:, 0]))
+        )
         metrics["lift_rate_gen"] = float(gen_m[:, MOMENTS.index("pen_lift_ratio")].mean())
         if all("lift_rate_raw" in s.meta for s in generated):
             raw = float(np.mean([s.meta["lift_rate_raw"] for s in generated]))
@@ -137,11 +215,10 @@ def evaluate(cases, references, htr, writer, batch_size=32, *, audit_indices=())
     if audit_indices:
         details = []
         for i in audit_indices:
-            gallery = refs[[w == writers[i] for w in ref_writers]]
             details.append(
                 dict(
                     cer=compute_cer(predictions[i], real[i].text),
-                    writer_cos_sim=writer_cosine_sim(queries[i], gallery.mean(0)),
+                    writer_cos_sim=float(cosine[i]),
                 )
             )
         return metrics, details

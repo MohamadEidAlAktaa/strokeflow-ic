@@ -30,6 +30,9 @@ def _span(batch):
     prefix = max(cut, 1)
     return replace(
         batch,
+        full_ref=None,
+        full_ref_mask=None,
+        prefix_indices=None,
         ref=batch.ref[:, :prefix],
         ref_mask=batch.ref_mask[:, :prefix] & (cut > 0),
         ref_ids=batch.ref_ids[:, :prefix],
@@ -41,10 +44,13 @@ def _span(batch):
 
 
 @contextmanager
-def adapt_writer_lora(model, ref_samples, steps=50, lr=1e-3, prior_weight=1e-2, *, amp_bf16=True):
-    """Fit rank-four attention updates and restore exact module identity on exit."""
-    if not ref_samples or steps < 0 or lr <= 0 or prior_weight < 0:
+def adapt_writer_lora(
+    model, ref_samples, steps=100, lr=1e-3, prior_weight=1e-2, *, rank=4, amp_bf16=True
+):
+    """Fit temporary attention updates with a zero-centered prior per writer."""
+    if not ref_samples or steps < 0 or rank < 1 or lr <= 0 or prior_weight < 0:
         raise ValueError("invalid writer adaptation settings")
+    effective_prior = prior_weight / len(ref_samples)
     requires_grad = {p: p.requires_grad for p in model.parameters()}
     modes = {m: m.training for m in model.modules()}
     originals, params = [], []
@@ -53,11 +59,11 @@ def adapt_writer_lora(model, ref_samples, steps=50, lr=1e-3, prior_weight=1e-2, 
         for block in model.blocks:
             for name in ("qkv", "proj"):
                 base = getattr(block.attn, name)
-                adapter = LoRALinear(base)
+                adapter = LoRALinear(base, rank)
                 originals.append((block.attn, name, base))
                 setattr(block.attn, name, adapter)
                 params.extend([adapter.A, adapter.B])
-        optimizer = torch.optim.Adam(params, lr=lr, weight_decay=prior_weight)
+        optimizer = torch.optim.Adam(params, lr=lr)
         # Reuse one batch per held-out word. The one-shot mask changes each step.
         batches = {}
         with torch.enable_grad():
@@ -72,6 +78,8 @@ def adapt_writer_lora(model, ref_samples, steps=50, lr=1e-3, prior_weight=1e-2, 
                 optimizer.zero_grad(set_to_none=True)
                 with autocast(model.device.type, amp_bf16):
                     loss = model.loss(batch)["loss"]
+                if effective_prior:
+                    loss = loss + effective_prior * sum(p.square().sum() for p in params)
                 loss.backward()
                 nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True)
                 optimizer.step()

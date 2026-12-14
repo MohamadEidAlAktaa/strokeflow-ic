@@ -53,20 +53,28 @@ class SyntheticWriterGenerator:
     glyphs.register_glyph before constructing a writer.
     """
 
-    def __init__(self, seed=42, writer_id=None, *, join_mode=None, profile=None):
+    def __init__(
+        self, seed=42, writer_id=None, *, join_mode=None, profile=None, widened_style: bool = False
+    ):
         self.rng = rng = np.random.default_rng(seed)
         self.writer_id = writer_id or f"synthetic-{seed}"
         self.count = 0
         if profile is None:
             profile = WriterProfile(
-                slant_deg=float(rng.normal(0, 12)),
-                x_height_ratio=float(rng.lognormal(np.log(2 / 3), 0.08)),
-                aspect=float(rng.lognormal(0, 0.13)),
-                curvature_gain=float(rng.uniform(0.7, 1.4)),
+                slant_deg=float(rng.uniform(-24, 24) if widened_style else rng.normal(0, 12)),
+                x_height_ratio=float(
+                    rng.uniform(0.75, 1.30) if widened_style else rng.lognormal(np.log(2 / 3), 0.08)
+                ),
+                aspect=float(rng.uniform(0.65, 1.45) if widened_style else rng.lognormal(0, 0.13)),
+                curvature_gain=float(
+                    rng.uniform(0.6, 1.6) if widened_style else rng.uniform(0.7, 1.4)
+                ),
                 join_mode=join_mode or str(rng.choice(["none", "partial", "full"])),
                 allograph_map={c: int(rng.integers(len(forms))) for c, forms in GLYPHS.items()},
                 gp_warp_seed=int(rng.integers(2**32)),
-                spacing=float(rng.uniform(0.12, 0.34)),
+                spacing=float(
+                    rng.uniform(-0.08, 0.35) if widened_style else rng.uniform(0.12, 0.34)
+                ),
             )
         if profile.join_mode not in ("none", "partial", "full"):
             raise ValueError("unknown join mode")

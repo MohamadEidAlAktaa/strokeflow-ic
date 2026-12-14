@@ -167,7 +167,7 @@ class StrokeFlowIC(ConditionedGenerator):
         lambda_p=None,
         noise_eps=0.0,
         aux_pen_bce=False,
-        pen_threshold=0.09,
+        pen_threshold=None,
         timestep_sampling=None,
         smooth_loss_weight=0.5,
         static_reference=False,
@@ -226,8 +226,12 @@ class StrokeFlowIC(ConditionedGenerator):
             self.heads = heads
         if pen_mode not in ("dequantize", "factorized", "joint_fm", "clean_bce") or max_ref_len < 1:
             raise ValueError("invalid pen mode or reference length")
-        if not 0 <= noise_eps < 1 or not 0 < pen_threshold < 1:
+        if pen_threshold is None:
+            pen_threshold = 0.0 if pen_mode == "joint_fm" else 0.09
+        if not 0 <= noise_eps < 1 or not math.isfinite(pen_threshold):
             raise ValueError("invalid pen noise or threshold")
+        if pen_mode != "joint_fm" and not 0 < pen_threshold < 1:
+            raise ValueError("invalid probability threshold")
         if writer_id_loss_weight and not num_train_writers:
             raise ValueError("writer supervision requires num_train_writers")
         self.writer_id_loss_weight = writer_id_loss_weight
@@ -264,7 +268,7 @@ class StrokeFlowIC(ConditionedGenerator):
         )
 
     def condition(self, batch, *, dropout=False, reference=None):
-        style, moments, features = reference or self.style_encoder(batch.ref, batch.ref_mask)
+        style, moments, features = reference or self.encode_prompt(batch)
         track, dur_loss = self.target_track(batch, style, self.boundary_jitter if dropout else 0)
         # Legacy prompts can be longer than the attention budget.
         n = min(batch.ref.size(1), self.max_ref_len, self.max_seq_len - track.size(1))
@@ -423,7 +427,7 @@ class StrokeFlowIC(ConditionedGenerator):
         )
 
     def loss(self, batch, *, step=0):
-        reference = self.style_encoder(batch.ref, batch.ref_mask)
+        reference = self.encode_prompt(batch)
         ctx, duration, moments = self.condition(batch, dropout=self.training, reference=reference)
         mask = batch.mask
         clean = batch.target
@@ -510,8 +514,8 @@ class StrokeFlowIC(ConditionedGenerator):
         # a writer's queries while keeping the same noise draws as single calls.
         ctx, _, _ = self.condition(batch, reference=reference)
         tracks, starts = [ctx.track[0]], [batch.char_starts[0]]
-        for text in texts[1:]:
-            batch.text = torch.tensor([self.vocab.encode(text)], device=self.device)
+        for i, text in enumerate(texts[1:], 1):
+            self._set_query(batch, text, i)
             track, _ = self.target_track(batch, ctx.style)
             tracks.append(track[0])
             starts.append(batch.char_starts[0])
@@ -541,10 +545,19 @@ class StrokeFlowIC(ConditionedGenerator):
         cfg_scale=None,
         cfg_text=None,
         cfg_style=None,
+        style_cfg_interval: tuple[float, float] | None = None,
+        pen_threshold=None,
     ):
         """Use nfe ODE evaluations, plus one clean classifier call for clean_bce."""
-        if nfe < 1 or solver not in ("euler", "midpoint"):
+        if nfe < 1 or solver not in ("euler", "midpoint", "heun"):
             raise ValueError("invalid ODE solver or evaluation budget")
+        if style_cfg_interval is not None:
+            lo, hi = style_cfg_interval
+            if not 0 <= lo <= hi <= 1:
+                raise ValueError("style CFG interval must lie in [0, 1]")
+        threshold = self.pen_threshold if pen_threshold is None else pen_threshold
+        if not math.isfinite(threshold) or (self.pen_mode == "clean_bce" and not 0 < threshold < 1):
+            raise ValueError("invalid pen threshold")
         positions = torch.arange(ctx.track.size(1), device=self.device)
         mask = positions[None] < torch.tensor(lengths, device=self.device)[:, None]
         x = self._pad([torch.randn(n, self.flow_dim, device=self.device) for n in lengths])
@@ -552,27 +565,38 @@ class StrokeFlowIC(ConditionedGenerator):
             cfg_scale = 1.0 if self.absolute else 1.5
         text = cfg_scale if cfg_text is None else cfg_text
         style = cfg_scale if cfg_style is None else cfg_style
-        branches = [ctx]
-        if text != 1 or style != 1:
+
+        def prepare(scale):
+            if text == scale == 1:
+                return ctx, mask, 1
             drop = mask[:, 0]
-            branches = [ctx.drop(drop, drop)]
-            if text != style:
-                branches.append(ctx.drop(~drop, drop))
-            branches.append(ctx)
-            ctx = Context(*(torch.cat([getattr(c, k) for c in branches]) for k in vars(ctx)))
-            mask = mask.repeat(len(branches), 1)
+            if scale == 1 and style_cfg_interval is not None:
+                # Guide only text, holding the reference fixed in both branches.
+                branches = [ctx.drop(drop, ~drop), ctx]
+            elif text == scale:
+                branches = [ctx.drop(drop, drop), ctx]
+            else:
+                branches = [ctx.drop(drop, drop), ctx.drop(~drop, drop), ctx]
+            context = Context(*(torch.cat([getattr(c, k) for c in branches]) for k in vars(ctx)))
+            return context, mask.repeat(len(branches), 1), len(branches)
+
+        guided = prepare(style)
+        if style_cfg_interval is not None:
+            unit = prepare(1.0) if style != 1 else guided
 
         def field(state, time):
-            t = state.new_full((len(mask),), time)
-            inputs = torch.cat([state] * len(branches)) if len(branches) > 1 else state
-            v, p = self(inputs, t, ctx, mask)
+            inside = style_cfg_interval is None or lo <= time <= hi
+            context, valid, count = guided if inside else unit
+            t = state.new_full((len(valid),), time)
+            inputs = torch.cat([state] * count) if count > 1 else state
+            v, p = self(inputs, t, context, valid)
 
             def guide(y):
-                if y is None or len(branches) == 1:
+                if y is None or count == 1:
                     return y
-                if text == style:
-                    empty, both = y.chunk(2)
-                    return empty + text * (both - empty)
+                if count == 2:
+                    base, both = y.chunk(2)
+                    return base + text * (both - base)
                 empty, content, both = y.chunk(3)
                 return empty + text * (content - empty) + style * (both - content)
 
@@ -581,16 +605,21 @@ class StrokeFlowIC(ConditionedGenerator):
         i = 0
         while i < nfe:
             v, p = field(x, i / nfe)
-            steps = 2 if solver == "midpoint" and i + 1 < nfe else 1
+            steps = 2 if solver != "euler" and i + 1 < nfe else 1
+            dt = steps / nfe
             if steps == 2:
-                v, p = field(x + v / nfe, (i + 1) / nfe)
-            x = x + v * (steps / nfe)
+                if solver == "heun":
+                    v2, p = field(x + dt * v, (i + 2) / nfe)
+                    v = 0.5 * (v + v2)
+                else:
+                    v, p = field(x + v / nfe, (i + 1) / nfe)
+            x = x + v * dt
             i += steps
         if self.pen_mode == "clean_bce":
             _, p = field(x, 1.0)
-            x = torch.cat([x, (p.sigmoid() > self.pen_threshold)[..., None]], -1)
+            x = torch.cat([x, (p.sigmoid() > threshold)[..., None]], -1)
         elif self.pen_mode == "factorized":
             x = torch.cat([x, (p > 0)[..., None]], -1)
         else:
-            x[..., -1] = (x[..., -1] > 0).float()
+            x[..., -1] = (x[..., -1] > (threshold if self.pen_mode == "joint_fm" else 0)).float()
         return x

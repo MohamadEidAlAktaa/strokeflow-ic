@@ -84,6 +84,28 @@ diameter in x-height units. InkSight is optional. To use a downloaded model,
 pass `prefer_inksight=True` and an `inksight_predictor` callable taking a uint8
 RGB array and returning ordered polylines in image pixels.
 
+### Synthesize from a PDF or photo
+
+Use a trained StrokeFlowIC checkpoint and one transcript per detected ink line.
+Separate multiple transcripts with literal newlines in the quoted argument.
+
+```sh
+.venv/bin/python scripts/synthesize_from_sample.py \
+  --reference notes.pdf --ref-text "A sample of my writing" \
+  --target-text "A new message in the same handwriting" \
+  --checkpoint checkpoints/champ_v2_static/model.pt \
+  --htr-checkpoint checkpoints/eval/htr.pt --out-dir outputs/demo \
+  --adapt-steps 100 --adapt-rank 8
+```
+
+The CLI accepts open PDF paths, filled brush outlines and photos. It uses
+the supplied transcript for forced alignment and warns if no CTC path exists.
+Adaptation is optional and lasts only for this invocation. Omit
+`--adapt-steps` for in-context generation. Use `--line-width` to change
+the default 22-character wrap. The output directory contains vector ink in
+`synthesized.svg`, a pen rendering in `synthesized_appearance.png` and a
+side-by-side preview in `comparison.png`.
+
 ## Train and evaluate online models
 
 After preparing the frozen splits, run
@@ -207,7 +229,7 @@ guidance scales set to one. Check that both `flow_blind_ratio` and
 
 These arms sample complete training targets within the token cap, batch by
 length, and apply the same affine transform to a writer's prompt and target.
-During training a random contiguous reference window supplies keys and values
+During training random reference slices supply keys and values
 shared across the six blocks (`static_reference: true`). The default schedule
 uses uniform timestep sampling, 100 warmup steps and cosine decay to step 3000,
 with validation snapshots every 500 steps. Sampling uses 40 Euler evaluations
@@ -215,6 +237,29 @@ and text/style guidance of 1.5 each. Override these with `--eval-nfe`,
 `--eval-cfg-text` and `--eval-cfg-style`. The shorter `--cfg-text` and
 `--cfg-style` aliases still work. `--output-root` relocates outputs, checkpoints
 and the ledger together.
+
+### Champion v2
+
+Both Wave 2 arms use the R2 absolute cache. Run each config with
+`scripts/run_experiment.py --config configs/<name>.yaml`.
+`champ_v2_static` trains for 3,000 synthetic and 9,000 BRUSH steps.
+`champ_v2_prefix` uses 2,000 synthetic and 6,000 BRUSH steps.
+Checkpoints include raw and EMA weights. Evaluation and synthesis prefer
+EMA weights when available.
+
+Validation reports CER with ground-truth character durations and the mean
+absolute slant difference between each real target and its same-writer
+references. The `_ci_lo` and `_ci_hi` fields give 95% percentile intervals
+from 1,000 writer resamples with a fixed retrieval gallery.
+
+Follow the [Wave 2 selection rule](docs/FABLE_AUDIT_V4_CHAMPION.md).
+Among validation settings with writer Top-1 of at least 45%, select the
+lowest CER and break ties by lower EER. For `champ_v2_kshot_lora8`, pass
+the chosen `--init-checkpoint`, `--cfg-text`, `--cfg-style` and any tuned
+`--pen-threshold` to either runner. The checkpoint determines the reference
+architecture. The sweep compares in-context generation and rank-8 LoRA at
+K = 1, 3, 5, 10 and 25. Reserve `--split test` for the single final evaluation
+with frozen settings and a fresh experiment ID.
 
 ### Gate 1 and the absolute-coordinate ablations on Modal
 

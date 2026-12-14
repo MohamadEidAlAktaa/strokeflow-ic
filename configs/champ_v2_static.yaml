@@ -1,0 +1,27 @@
+extends: w1_base.yaml
+exp_id: champ_v2_static
+model_args:
+  static_reference: true
+  prefix_lm_mask: false
+  max_ref_len: 384
+  max_seq_len: 640
+  boundary_jitter: 0.10
+character_dropout: true
+widened_synthetic_style: true
+pretrain_synthetic_steps: 3000
+pretrain_synthetic_writers: 2000
+max_steps: 12000
+batch_size: 64
+micro_batch_size: 64
+lr: 0.0003
+warmup_steps: 500
+ema_decay: 0.999
+sampling:
+  nfe: 40
+  solver: heun
+  cfg_text: 1.5
+  cfg_style: 2.5
+  style_cfg_interval: [0.2, 0.8]
+  decode_guardrails: false
+cfg_sweep: [[1.5, 1.5], [1.5, 2.5], [1.5, 3.0], [2.0, 2.5]]
+oracle_duration_diag: true

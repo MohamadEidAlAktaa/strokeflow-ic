@@ -77,13 +77,13 @@ def render_appearance(points, appearance: AppearanceProfile, height=96, pad=12):
     return _render(points, height, pad, None, appearance)
 
 
-def export_svg(points, out_path, appearance=None):
-    paths, width, scale = _layout(points, 96, 12)
-    svg = svgwrite.Drawing(str(out_path), size=(width, 96))
-    svg.viewbox(0, 0, width, 96)
+def export_svg(points, out_path, appearance=None, *, height=96, pad=12):
+    paths, width, scale = _layout(points, height, pad)
+    svg = svgwrite.Drawing(str(out_path), size=(width, height))
+    svg.viewbox(0, 0, width, height)
     profile = appearance or AppearanceProfile()
     color = svgwrite.rgb(*profile.ink_rgb)
-    svg.add(svg.rect((0, 0), (width, 96), fill=svgwrite.rgb(*profile.bg_rgb)))
+    svg.add(svg.rect((0, 0), (width, height), fill=svgwrite.rgb(*profile.bg_rgb)))
     for path in paths:
         d = _diameters(path, appearance, scale) if appearance else np.full(len(path), 1.5)
         if len(path) == 1:

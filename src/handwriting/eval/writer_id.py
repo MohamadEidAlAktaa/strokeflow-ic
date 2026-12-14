@@ -97,10 +97,14 @@ def _gallery(gen_embs, true_writer_ids, gallery_embs, gallery_writer_ids):
     return scores, matches
 
 
-def writer_top1_top5(gen_embs, true_writer_ids, gallery_embs, gallery_writer_ids):
+def ranked_hits(gen_embs, true_writer_ids, gallery_embs, gallery_writer_ids):
     scores, matches = _gallery(gen_embs, true_writer_ids, gallery_embs, gallery_writer_ids)
     ranking = np.argsort(-scores, axis=1, kind="stable")
-    hits = np.take_along_axis(matches, ranking, axis=1)
+    return np.take_along_axis(matches, ranking, axis=1)
+
+
+def writer_top1_top5(gen_embs, true_writer_ids, gallery_embs, gallery_writer_ids):
+    hits = ranked_hits(gen_embs, true_writer_ids, gallery_embs, gallery_writer_ids)
     return float(hits[:, 0].mean()), float(hits[:, :5].any(1).mean())
 
 

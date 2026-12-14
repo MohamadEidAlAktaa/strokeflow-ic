@@ -1,0 +1,7 @@
+extends: champ_v2_static.yaml
+exp_id: champ_v2_prefix
+model_args:
+  static_reference: false
+  prefix_lm_mask: true
+pretrain_synthetic_steps: 2000
+max_steps: 8000

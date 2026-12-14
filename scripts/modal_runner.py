@@ -101,6 +101,7 @@ def run_experiment_remote(
     eval_only=False,
     kill_step=None,
     min_style_top1=None,
+    sampling_overrides=None,
 ):
     """Persist the full run and send only the comparison artifacts back to the caller."""
     from handwriting.experiment import read_config, valid_exp_id
@@ -141,6 +142,8 @@ def run_experiment_remote(
         command.extend(["--max-steps", str(max_steps)])
     if init_checkpoint:
         command.extend(["--init-checkpoint", init_checkpoint])
+    for key, value in (sampling_overrides or {}).items():
+        command.extend(["--" + key.replace("_", "-"), str(value)])
     if eval_only:
         command.append("--eval-only")
     if kill_step is not None:
@@ -221,6 +224,9 @@ def main(
     exp_suffix: str = "",
     append_ledger: bool = True,
     init_checkpoint: str = "",
+    cfg_text: float | None = None,
+    cfg_style: float | None = None,
+    pen_threshold: float | None = None,
     eval_only: bool = False,
     kill_step: int | None = None,
     min_style_top1: float | None = None,
@@ -251,6 +257,13 @@ def main(
         else set()
     )
     jobs, expected = [], {}
+    overrides = {
+        key: value
+        for key, value in dict(
+            cfg_text=cfg_text, cfg_style=cfg_style, pen_threshold=pen_threshold
+        ).items()
+        if value is not None
+    }
     for item in configs.split(","):
         path = (ROOT / item.strip()).resolve()
         if path.suffix != ".yaml" or not path.is_relative_to(ROOT / "configs"):
@@ -258,6 +271,12 @@ def main(
         cfg = read_config(path)
         if init_checkpoint:
             cfg["init_checkpoint"] = init_checkpoint
+        if overrides:
+            if cfg["model"] != "strokeflow_ic" or not all(map(math.isfinite, overrides.values())):
+                raise ValueError("evaluation overrides require finite StrokeFlow settings")
+            cfg.setdefault("sampling", {}).update(overrides)
+            if cfg_text is not None or cfg_style is not None:
+                cfg.pop("cfg_sweep", None)
         if eval_only:
             cfg["eval_only"] = True
         if cfg.get("eval_only") and not cfg.get("init_checkpoint"):
@@ -283,6 +302,7 @@ def main(
                 cfg.get("eval_only", False),
                 kill_step,
                 min_style_top1,
+                overrides,
             )
         )
         expected[exp_id] = dict(

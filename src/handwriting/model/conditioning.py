@@ -42,6 +42,10 @@ class Batch:
     real_variance: torch.Tensor | None = None
     writer_ids: torch.Tensor | None = None
     char_starts: torch.Tensor | None = None
+    full_ref: torch.Tensor | None = None
+    full_ref_mask: torch.Tensor | None = None
+    prefix_indices: torch.Tensor | None = None
+    oracle_durations: list[torch.Tensor] | None = None
 
 
 def encode(sample, representation, stats=None, step=0.1):
@@ -98,6 +102,39 @@ def _reference(sample, vocab, representation, stats, step):
     phi = (t + 0.5 - starts[runs]) / counts[runs]
     phi[indices < 0] = 0
     return seq, ids, torch.stack((tau, phi), -1)
+
+
+def _prefix_indices(lengths, budget, random_window=False):
+    """Allocate tokens round-robin, then keep each phrase's slice contiguous."""
+    if random_window and len(lengths) <= 2:
+        # Preserve a contiguous crop when a single window can span both phrases.
+        lo, hi = 0, sum(lengths) - budget
+        if len(lengths) == 2 and budget > 1:
+            lo = max(lo, lengths[0] - budget + 1)
+            hi = min(hi, lengths[0] - 1)
+        start = int(torch.randint(lo, hi + 1, ()))
+        return torch.arange(start, start + budget)
+    counts = [0] * len(lengths)
+    # Spend short phrases' unused shares on longer phrases.
+    for j, i in enumerate(sorted(range(len(lengths)), key=lengths.__getitem__)):
+        remaining = len(lengths) - j
+        if lengths[i] > budget // remaining:
+            break
+        counts[i] = lengths[i]
+        budget -= lengths[i]
+    active = [i for i, count in enumerate(counts) if not count]
+    if active:
+        share, extra = divmod(budget, len(active))
+        if not share:
+            active = [active[j * len(active) // budget] for j in range(budget)]
+        for j, i in enumerate(active):
+            counts[i] = share + (j < extra)
+    starts = np.cumsum([0, *lengths[:-1]])
+    if random_window:
+        starts += (torch.rand(len(lengths)).numpy() * (np.subtract(lengths, counts) + 1)).astype(
+            int
+        )
+    return torch.cat([torch.arange(a, a + n) for a, n in zip(starts, counts)])
 
 
 class ConditionedGenerator(nn.Module):
@@ -178,7 +215,7 @@ class ConditionedGenerator(nn.Module):
     def prompt(self, references, texts):
         if not all(texts):
             raise ValueError("expected nonempty target text")
-        rows = []
+        rows, full, indices = [], [], []
         for refs in references:
             words = [
                 _reference(s, self.vocab, self.representation, self.stats, self.step)
@@ -187,45 +224,62 @@ class ConditionedGenerator(nn.Module):
             ]
             if not words:
                 raise ValueError("each prompt needs some ink")
-            # At evaluation, spend the fixed budget across all K references.
-            # A single prefix of the concatenation can exclude every word but one.
-            if self.absolute and not self.training and len(words) > 1:
-                budget, remainder = divmod(self.max_ref_len, len(words))
-                words = [
-                    tuple(t[: budget + (i < remainder)] for t in word)
-                    for i, word in enumerate(words)
-                ]
             row = tuple(torch.cat(parts) for parts in zip(*words))
-            if self.absolute and len(row[0]) > self.max_ref_len:
-                windows = len(row[0]) - self.max_ref_len + 1
-                start = (
-                    int(torch.randint(windows, ()))
-                    if self.training and self.random_ref_window
-                    else 0
+            length = len(row[0])
+            full.append(row[0])
+            budget = getattr(self, "max_ref_len", length)
+            if length > budget:
+                index = _prefix_indices(
+                    [len(word[0]) for word in words],
+                    budget,
+                    self.training and self.random_ref_window,
                 )
-                row = tuple(x[start : start + self.max_ref_len] for x in row)
+                row = tuple(x[index] for x in row)
+            else:
+                index = torch.arange(length)
+            indices.append(index)
             rows.append(row)
         strokes, labels, phases = zip(*rows)
         ref = self._pad(strokes)
-        return Batch(
+        batch = Batch(
             ref,
             _mask(strokes, ref.size(1), self.device),
             self._pad(labels),
             self._pad(phases),
             self._pad([torch.tensor(self.vocab.encode(t)) for t in texts]),
         )
+        if any(len(s) > len(i) for s, i in zip(full, indices)):
+            batch.full_ref = self._pad(full)
+            batch.full_ref_mask = _mask(full, batch.full_ref.size(1), self.device)
+            batch.prefix_indices = self._pad(indices)
+        return batch
+
+    def encode_prompt(self, batch):
+        """Pool all reference ink and gather local features at the selected positions."""
+        if batch.full_ref is None:
+            return self.style_encoder(batch.ref, batch.ref_mask)
+        style, moments, features = self.style_encoder(batch.full_ref, batch.full_ref_mask)
+        index = batch.prefix_indices[..., None].expand(-1, -1, features.size(-1))
+        return style, moments, features.gather(1, index)
 
     def sample(self, ref_samples, text, **options):
         """Generate a canonical sample from a reference list and a transcript."""
         return self.sample_many(ref_samples, [text], **options)[0]
 
     @torch.no_grad()
-    def sample_many(self, ref_samples, texts, *, decode_guardrails=False, **options):
+    def sample_many(
+        self, ref_samples, texts, *, decode_guardrails=False, oracle_durations=None, **options
+    ):
         """Reuse the writer's tokens and style for independent target words."""
         if not texts or not all(texts):
             raise ValueError("expected nonempty target text")
         batch = self.prompt([ref_samples], [texts[0]])
-        reference = self.style_encoder(batch.ref, batch.ref_mask)
+        if oracle_durations is not None:
+            if len(oracle_durations) != len(texts):
+                raise ValueError("expected one duration vector per query")
+            batch.oracle_durations = oracle_durations
+            self._set_query(batch, texts[0], 0)
+        reference = self.encode_prompt(batch)
         samples = []
         draws = self._draws(batch, reference, texts, **options)
         for text, (tokens, starts) in zip(texts, draws, strict=True):
@@ -238,9 +292,23 @@ class ConditionedGenerator(nn.Module):
             samples.append(sample)
         return samples
 
+    def _set_query(self, batch, text, index):
+        batch.text = torch.tensor([self.vocab.encode(text)], device=self.device)
+        if batch.oracle_durations is not None:
+            counts = torch.as_tensor(batch.oracle_durations[index], dtype=torch.float32)
+            if (
+                counts.shape != (len(text),)
+                or not counts.isfinite().all()
+                or (counts < 0).any()
+                or counts.sum() < 1
+            ):
+                raise ValueError("expected nonnegative aligned durations with at least one token")
+            batch.durations = counts[None].to(self.device)
+
     def _draws(self, batch, reference, texts, **options):
-        for text in texts:
-            batch.text = torch.tensor([self.vocab.encode(text)], device=self.device)
+        for i, text in enumerate(texts):
+            if i:
+                self._set_query(batch, text, i)
             tokens = self._sample_tokens(batch, reference, **options)
             yield tokens, batch.char_starts[0]
 
@@ -329,7 +397,7 @@ class ConditionedGenerator(nn.Module):
         return batch
 
     def target_track(self, batch, style, jitter=0.0):
-        log_dur = self.duration(batch.text, style)
+        log_dur = None if batch.oracle_durations is not None else self.duration(batch.text, style)
         valid = batch.text != 0
         # BRUSH spaces have no pen samples. Giving each a mandatory token at
         # inference lengthens the sequence relative to its training alignment.
@@ -337,7 +405,11 @@ class ConditionedGenerator(nn.Module):
             ink = valid & (batch.text != self.vocab.ids[" "])
             valid = torch.where(ink.any(1, keepdim=True), ink, valid)
         if batch.target is None:
-            durations = log_dur.clamp(0, math.log(self.max_seq_len)).exp().round() * valid
+            durations = (
+                batch.durations
+                if batch.oracle_durations is not None
+                else log_dur.clamp(0, math.log(self.max_seq_len)).exp().round() * valid
+            )
             width = min(self.max_target_len, int(durations.sum().item()))
             lengths = width
             loss = None
