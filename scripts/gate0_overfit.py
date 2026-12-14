@@ -71,6 +71,9 @@ def main():
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--nfe", type=int, default=32)
     parser.add_argument("--solver", choices=("midpoint", "euler"), default="midpoint")
+    parser.add_argument(
+        "--timestep-sampling", choices=("logit_normal", "uniform"), default=None
+    )
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
     if min(args.steps, args.samples, args.batch_size, args.lr, args.nfe) <= 0:
@@ -106,6 +109,8 @@ def main():
         boundary_jitter=0,
         random_ref_window=False,
     )
+    if args.timestep_sampling is not None:
+        options["timestep_sampling"] = args.timestep_sampling
     model = StrokeFlowIC(vocab, stats=dataset.stats, **options).to(args.device)
     pairs = FixedPairs(dataset, splits, args.samples, model.max_target_len, args.seed)
     groups = pairs.evaluation_groups(lookup)
