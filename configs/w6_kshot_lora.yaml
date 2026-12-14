@@ -2,6 +2,12 @@ extends: w1_base.yaml
 exp_id: w6_kshot_lora
 # Evaluate a single CFG setting across K and adaptation methods.
 cfg_sweep: []
+sampling:
+  nfe: 40
+  solver: euler
+  cfg_text: 1.5
+  cfg_style: 2.5
+  decode_guardrails: false
 sweep_k: [1, 3, 5, 10, 25]
 tta_steps: 100
 eval_only: true
