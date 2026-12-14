@@ -96,7 +96,7 @@ def test_htr_and_writer_training_padding_and_gradients(device):
     torch.testing.assert_close(probs.exp().sum(-1), torch.ones_like(probs[:, :, 0]))
     targets = torch.tensor(vocab.encode("aa字بa"))
     recognition = ctc_loss(probs, targets, sizes, torch.tensor([2, 2, 1]))
-    assert recognition.device.type == "cpu" and recognition.dtype == torch.float32
+    assert recognition.device.type == device and recognition.dtype == torch.float32
     labels = torch.tensor([0, 1, 5], device=device)
     emb, logits, moments = writer(x, lengths, labels)
     assert emb.shape == (3, 128) and logits.shape == (3, 6) and moments.shape == (3, 3)
