@@ -6,6 +6,7 @@ from math import ceil
 import numpy as np
 
 from ..schema import stroke_slices
+from .cache import CachedStroke
 
 
 class PairConsistentAugmentor:
@@ -58,11 +59,14 @@ class CharacterDropoutCurriculum:
             idx = np.flatnonzero((s.char_ids >= 0) & keep[s.char_ids])
             if not len(idx):
                 continue
+            text = "".join(c for c in s.text if c not in removed)
+            ids = (keep.cumsum() - 1)[s.char_ids[idx]]
+            if isinstance(s, CachedStroke):
+                result.append(s.select_characters(idx, text, ids))
+                continue
             points = s.points[idx]
             points[:, 0] -= points[0, 0]
             points[np.r_[np.diff(idx) != 1, True], 3] = 1
-            text = "".join(c for c in s.text if c not in removed)
-            ids = (keep.cumsum() - 1)[s.char_ids[idx]]
             times = None if s.timestamps is None else s.timestamps[idx]
             result.append(replace(s, text=text, points=points, char_ids=ids, timestamps=times))
         return result, target_sample

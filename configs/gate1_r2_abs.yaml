@@ -1,0 +1,5 @@
+extends: exp_002_r2_abs.yaml
+exp_id: gate1_r2_abs
+batch_size: 64
+micro_batch_size: 64
+cfg_sweep: [[1.0, 1.0], [1.5, 1.5]]

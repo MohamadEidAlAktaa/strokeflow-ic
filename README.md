@@ -96,7 +96,9 @@ This writes `htr.pt`, `writer.pt` and `metrics.json` to `checkpoints/eval/`.
 The CLI uses training writers for the vocabulary and classifier, evaluates real
 held-out queries against same-split galleries, and records the split hash.
 For a smoke run, add `--max-train-steps 2 --max-targets-per-writer 1 --output-dir checkpoints/eval/smoke`.
-MPS is selected when available. The CTC loss always runs on CPU in float32.
+Training scripts prefer CUDA, then MPS, then CPU. Use `--device` to override.
+CUDA uses bf16 autocast by default. Pass `--no-amp-bf16` to disable it.
+The CTC loss runs on CPU in float32 and returns to the training device.
 
 ```python
 import torch
@@ -141,10 +143,10 @@ For isolated fixtures, `--data-dir` and `--eval-dir` point to a processed
 dataset and matching evaluator checkpoints. The runner checks the split
 hash, writer partitions and evaluator metadata before training.
 
-| Config | Named arms (suffixes) | Training minutes per arm |
+| Config | Named arms (suffixes) | Training budget per arm |
 | --- | --- | --- |
-| exp_001 | MDN on R1 | 10 |
-| exp_002 | _r1, _r2 | 25 |
+| exp_001 | MDN on R1 | 3000 steps |
+| exp_002 | _r1, _r2 | 15 min each, 25 min unsuffixed |
 | exp_003 | _deq, _fact | 15 |
 | exp_004 | _soft, _hard, _none | 20 |
 | exp_005 | _on, _off (character dropout) | 20 |
@@ -207,5 +209,45 @@ These arms sample complete training targets within the token cap, batch by
 length, and apply the same affine transform to a writer's prompt and target.
 During training a random contiguous reference window supplies keys and values
 shared across the six blocks (`static_reference: true`). The default schedule
-uses 100 warmup steps and cosine decay to step 2000, with validation snapshots
-every 500 steps. Use `--cfg-text` and `--cfg-style` for independent guidance.
+uses uniform timestep sampling, 100 warmup steps and cosine decay to step 3000,
+with validation snapshots every 500 steps. Sampling uses 40 Euler evaluations
+and text/style guidance of 1.5 each. Override these with `--eval-nfe`,
+`--eval-cfg-text` and `--eval-cfg-style`. The shorter `--cfg-text` and
+`--cfg-style` aliases still work. `--output-root` relocates outputs, checkpoints
+and the ledger together.
+
+### Gate 1 and the absolute-coordinate ablations on Modal
+
+With Modal 1.4 configured and the caches and frozen evaluators available locally,
+sync the inputs once. The second command starts a paid L40S run.
+
+```sh
+.venv/bin/python -m modal run scripts/modal_runner.py --sync-only
+.venv/bin/python -m modal run scripts/modal_runner.py --skip-sync --configs configs/gate1_r2_abs.yaml
+```
+
+Gate 1 trains one model with batch size 64. It scores the same prompts and
+noise seeds at guidance (1, 1) and (1.5, 1.5). In `metrics.json`, compare
+`cfg_1_1_cer_overall` with `cfg_1.5_1.5_cer_overall`. The unprefixed metrics
+and grid use (1.5, 1.5). An explicit guidance override on `run_experiment.py`
+selects a single setting.
+
+To run multiple arms in parallel, pass comma-separated config paths.
+
+```sh
+.venv/bin/python -m modal run scripts/modal_runner.py --skip-sync \
+  --configs configs/exp_002_r2_abs.yaml,configs/exp_002_r1_abs.yaml,configs/exp_001.yaml
+```
+
+Use the named EXP-003 through EXP-007 arms above with `_abs` appended, and
+`exp_008_abs.yaml` for the adaptation sweep. Each inherits the R2 absolute
+configuration. EXP-006 synth fits a reusable pool of 256 synthetic writers
+using train transcripts and BRUSH statistics. Its 3000 steps split evenly
+between synthetic and BRUSH data.
+
+The runner defaults to 15 targets per validation writer. Each worker has a
+40-minute timeout and persists its checkpoint and audits under
+`/vol/runs/<id>/`. The local runner verifies the returned artifacts, saves them
+under `outputs/<id>/`, and appends the local Git SHA and metrics to the ledger.
+Use `--no-append-ledger` for smoke runs and a fresh `--exp-suffix _trial2`
+for reruns. Sync skips existing files and rejects size differences.

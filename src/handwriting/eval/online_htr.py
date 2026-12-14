@@ -39,7 +39,7 @@ def decode_greedy(log_probs, vocab, lengths=None):
 
 
 class _DilatedResBlock(nn.Module):
-    """Padding-invariant O(L) multi-scale gated dilated Conv1D block (MPS-native)."""
+    """Padding-invariant O(L) multi-scale gated dilated Conv1D block."""
 
     def __init__(self, dim: int = 256, dilation: int = 1):
         super().__init__()
@@ -94,7 +94,7 @@ class OnlineCTCHTR(nn.Module):
         for block in self.blocks:
             h = block(h, valid)
         features = self.norm(h)
-        return self.classifier(features).log_softmax(-1), lengths
+        return self.classifier(features).float().log_softmax(-1), lengths
 
     def decode_greedy(self, log_probs, lengths=None):
         return decode_greedy(log_probs, self.vocab, lengths)
@@ -108,7 +108,7 @@ def ctc_loss(log_probs, targets, input_lengths, target_lengths):
         input_lengths.cpu(),
         target_lengths.cpu(),
         blank=0,
-    )
+    ).to(log_probs.device)
 
 
 def _edit_counts(pred, ref, seen_chars):

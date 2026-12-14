@@ -1,0 +1,4 @@
+extends: exp_002_r2_abs.yaml
+exp_id: exp_008_abs
+sweep_k: [1, 3, 5, 10, 25]
+tta_steps: 50

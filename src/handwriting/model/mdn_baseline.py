@@ -29,7 +29,9 @@ class MDNBaseline(ConditionedGenerator):
         return torch.cat([track, style[:, None].expand(-1, track.size(1), -1)], -1), duration
 
     def _predict(self, previous, context, state=None):
-        hidden, state = self.gru(torch.cat((previous, context), -1), state)
+        # cuDNN recurrent kernels do not universally support bf16.
+        with torch.autocast(previous.device.type, enabled=False):
+            hidden, state = self.gru(torch.cat((previous, context), -1).float(), state)
         params = self.head(hidden).float()
         pi, x, y, sx, sy, rho = params[..., :-1].chunk(6, -1)
         return (

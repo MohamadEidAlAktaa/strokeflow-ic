@@ -22,6 +22,21 @@ class CachedStroke:
     moments: np.ndarray
     w_bar: float
 
+    def select_characters(self, indices, text, char_ids):
+        """Remove strokes, resetting the ramp and breaking curves across gaps."""
+        geom = self.geom[indices]
+        geom[:, 0] += ramp(len(self.pen), len(self.text), self.w_bar)[indices]
+        geom[:, 0] -= geom[0, 0] + ramp(len(indices), len(text), self.w_bar)
+        pen = self.pen[indices]
+        gaps = np.diff(indices) != 1
+        if geom.shape[1] == 6:  # R2 move precedes a stroke.
+            starts = np.r_[True, gaps]
+            pen[starts] = 1
+            geom[starts, 2:] = 0
+        else:  # R1 lift follows a stroke.
+            pen[np.r_[gaps, True]] = 1
+        return replace(self, geom=geom, pen=pen, text=text, char_ids=char_ids)
+
     def affine(self, matrix):
         """Transform the fitted curve in physical units, keeping the original ramp."""
         geom = self.geom.copy()
@@ -47,7 +62,7 @@ def affine_pair(refs, target, *, slant, sx, sy):
     return [r.affine(matrix) for r in refs], target.affine(matrix)
 
 
-def _fit(sample, representation, w_bar, step, eps):
+def fit_stroke(sample, representation, w_bar, step, eps):
     geom, pen, ids = raw_geometry(sample, representation, w_bar, step=step, eps=eps)
     return CachedStroke(
         geom,
@@ -82,7 +97,7 @@ def build_cache(samples, splits, directory, representation, *, step=0.10, eps=0.
     if not train:
         raise ValueError("no training ink")
     w_bar = float(np.mean([float(np.ptp(s.points[:, 0])) / max(len(s.text), 1) for s in train]))
-    fit = partial(_fit, representation=representation, w_bar=w_bar, step=step, eps=eps)
+    fit = partial(fit_stroke, representation=representation, w_bar=w_bar, step=step, eps=eps)
     if workers == 1:
         rows = list(map(fit, samples))
     else:

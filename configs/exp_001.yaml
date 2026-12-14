@@ -6,8 +6,9 @@ model_args:
   max_seq_len: 1024
 sampling:
   bias: 1.0
-budget_minutes: 10
+max_steps: 3000
+amp_bf16: true
 batch_size: 32
-micro_batch_size: 8
+micro_batch_size: 16
 eval_k: 5
 character_dropout: false

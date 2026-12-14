@@ -11,19 +11,19 @@ model_args:
   max_ref_len: 128
   max_seq_len: 384
   pen_mode: factorized
-  timestep_sampling: logit_normal
+  timestep_sampling: uniform
   text_drop_prob: 0.10
   style_drop_prob: 0.10
   ref_text_drop_prob: 0.30
   smooth_loss_weight: 0.5
 sampling:
-  nfe: 32
-  solver: midpoint
-  cfg_text: 1.0
-  cfg_style: 1.0
+  nfe: 40
+  solver: euler
+  cfg_text: 1.5
+  cfg_style: 1.5
 batch_size: 48
 micro_batch_size: 48
-max_steps: 2000
+max_steps: 3000
 lr: 0.0005
 warmup_steps: 100
 audit_every: 500
@@ -31,3 +31,4 @@ eval_k: 5
 max_targets_per_writer: 10
 character_dropout: false
 amp_fp16: true
+amp_bf16: true

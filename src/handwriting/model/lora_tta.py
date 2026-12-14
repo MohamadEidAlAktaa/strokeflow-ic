@@ -8,6 +8,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from ..runtime import autocast
+
 
 class LoRALinear(nn.Module):
     def __init__(self, base, rank=4):
@@ -39,7 +41,7 @@ def _span(batch):
 
 
 @contextmanager
-def adapt_writer_lora(model, ref_samples, steps=50, lr=1e-3, prior_weight=1e-2):
+def adapt_writer_lora(model, ref_samples, steps=50, lr=1e-3, prior_weight=1e-2, *, amp_bf16=True):
     """Fit rank-four attention updates and restore exact module identity on exit."""
     if not ref_samples or steps < 0 or lr <= 0 or prior_weight < 0:
         raise ValueError("invalid writer adaptation settings")
@@ -68,7 +70,8 @@ def adapt_writer_lora(model, ref_samples, steps=50, lr=1e-3, prior_weight=1e-2):
                 if not refs:
                     batch = _span(batch)
                 optimizer.zero_grad(set_to_none=True)
-                loss = model.loss(batch)["loss"]
+                with autocast(model.device.type, amp_bf16):
+                    loss = model.loss(batch)["loss"]
                 loss.backward()
                 nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True)
                 optimizer.step()

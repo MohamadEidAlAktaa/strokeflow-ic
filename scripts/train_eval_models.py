@@ -19,6 +19,7 @@ from handwriting.eval.suite import (
     predict_batchwise,
 )
 from handwriting.eval.writer_id import OnlineWriterEncoder
+from handwriting.runtime import DEVICES, autocast, configure_device, default_device
 
 
 def train_epoch(samples, writer_ids, htr, writer, optimizer, args, rng, epoch=1, target_margin=0.2):
@@ -49,13 +50,14 @@ def train_epoch(samples, writer_ids, htr, writer, optimizer, args, rng, epoch=1,
         targets = torch.tensor([c for text in ids for c in text], dtype=torch.long)
         target_lengths = torch.tensor(list(map(len, ids)))
         optimizer.zero_grad(set_to_none=True)
-        log_probs, sizes = htr(x, lengths)
-        recognition = ctc_loss(log_probs, targets, sizes, target_lengths)
-        _, logits, estimates = writer(x, lengths, labels)
-        identification = F.cross_entropy(logits, labels)
-        moment_scale = moments.new_tensor([15.0, 1.0, 1.0])
-        auxiliary = F.smooth_l1_loss(estimates / moment_scale, moments / moment_scale)
-        loss = recognition + identification + 0.1 * auxiliary
+        with autocast(args.device, args.amp_bf16):
+            log_probs, sizes = htr(x, lengths)
+            recognition = ctc_loss(log_probs, targets, sizes, target_lengths)
+            _, logits, estimates = writer(x, lengths, labels)
+            identification = F.cross_entropy(logits, labels)
+            moment_scale = moments.new_tensor([15.0, 1.0, 1.0])
+            auxiliary = F.smooth_l1_loss(estimates / moment_scale, moments / moment_scale)
+            loss = recognition + identification + 0.1 * auxiliary
         if not torch.isfinite(loss):
             raise ValueError(f"nonfinite loss on {[(s.writer_id, s.sample_id) for s in batch]}")
         loss.backward()
@@ -96,8 +98,9 @@ def score(htr, writer, lookup, manifest, allowed, args):
     if not targets:
         raise ValueError(f"no frozen targets for K={args.k}")
 
-    gallery, _ = predict_batchwise(references, writer, None, args.batch_size)
-    queries, predictions = predict_batchwise(targets, writer, htr, args.batch_size)
+    with autocast(args.device, args.amp_bf16):
+        gallery, _ = predict_batchwise(references, writer, None, args.batch_size)
+        queries, predictions = predict_batchwise(targets, writer, htr, args.batch_size)
     metrics = legibility_metrics(predictions, [s.text for s in targets], seen)
     metrics.update(
         style_metrics(
@@ -114,9 +117,10 @@ def main():
     parser.add_argument("--output-dir", type=Path, default=Path("checkpoints/eval"))
     parser.add_argument(
         "--device",
-        choices=("cpu", "mps"),
-        default="mps" if torch.backends.mps.is_available() else "cpu",
+        choices=DEVICES,
+        default=default_device(),
     )
+    parser.add_argument("--amp-bf16", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=0.001)
@@ -143,6 +147,7 @@ def main():
     ):
         parser.error("training settings and limits must be positive")
     rng = random.Random(args.seed)
+    configure_device(args.device)
     torch.manual_seed(args.seed)
     splits, lookup, manifests = load_frozen_dataset(args.data_dir)
     writer_ids = {w: i for i, w in enumerate(splits["train"])}

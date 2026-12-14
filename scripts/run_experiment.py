@@ -4,11 +4,11 @@ import argparse
 import json
 import math
 import random
-import re
 import subprocess
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from functools import partial
 from itertools import accumulate
 from pathlib import Path
 from time import perf_counter
@@ -22,55 +22,58 @@ from handwriting.data.augment import (
     PairConsistentAugmentor,
 )
 from handwriting.data.brush import load_frozen_dataset
-from handwriting.data.cache import CachedStrokeDataset, affine_pair
+from handwriting.data.cache import CachedStrokeDataset, affine_pair, fit_stroke
 from handwriting.data.glyphs import GLYPHS
 from handwriting.data.synthetic import SyntheticWriterGenerator
 from handwriting.eval.online_htr import CharVocab, OnlineCTCHTR
 from handwriting.eval.renderer import save_audit_grid
 from handwriting.eval.suite import EvalCase, append_ledger_row, evaluate
 from handwriting.eval.writer_id import OnlineWriterEncoder
+from handwriting.experiment import read_config, valid_exp_id
 from handwriting.ingest.appearance import AppearanceProfile
 from handwriting.model import MDNBaseline, StrokeFlowIC, adapt_writer_lora
 from handwriting.model.conditioning import align_reference
+from handwriting.runtime import DEVICES, autocast, configure_device, default_device, timestamp
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def read_config(path):
-    """Variants inherit a sibling YAML file, overriding individual model options."""
-    config = yaml.safe_load(path.read_text())
-    if "extends" in config:
-        base = read_config(path.parent / config.pop("extends"))
-        config["model_args"] = base.get("model_args", {}) | config.get("model_args", {})
-        config = base | config
-    return config
-
-
-def parse_args():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--device", choices=["cpu", "mps"])
+    parser.add_argument("--device", choices=DEVICES)
     parser.add_argument("--split", choices=["val", "test"])
     parser.add_argument("--exp-id")
     parser.add_argument("--data-dir")
     parser.add_argument("--eval-dir")
     parser.add_argument("--cache-dir")
-    parser.add_argument("--cfg-text", type=float)
-    parser.add_argument("--cfg-style", type=float)
+    parser.add_argument("--output-root")
+    parser.add_argument("--amp-bf16", action=argparse.BooleanOptionalAction)
+    parser.add_argument("--eval-nfe", dest="nfe", type=int)
+    parser.add_argument("--cfg-text", "--eval-cfg-text", type=float)
+    parser.add_argument("--cfg-style", "--eval-cfg-style", type=float)
     for arg in ("max-steps", "eval-k", "max-eval-writers", "max-targets-per-writer"):
         parser.add_argument("--" + arg, type=int)
     parser.add_argument("--no-ledger", action="store_true", default=None)
-    args = vars(parser.parse_args())
+    args = vars(parser.parse_args(argv))
     config = read_config(args.pop("config"))
-    for key in ("cfg_text", "cfg_style"):
+    for key in ("nfe", "cfg_text", "cfg_style"):
         value = args.pop(key)
         if value is not None:
+            if config["model"] != "strokeflow_ic" or not math.isfinite(value):
+                parser.error("evaluation overrides require finite StrokeFlow settings")
+            if key == "nfe" and value < 1:
+                parser.error("eval-nfe must be positive")
+            if key != "nfe":
+                config.pop("cfg_sweep", None)
             config.setdefault("sampling", {})[key] = value
     if args["eval_k"] is not None and config.get("sweep_k"):
         config["sweep_k"] = [args["eval_k"]]
     cfg = dict(
         seed=42,
-        device="mps" if torch.backends.mps.is_available() else "cpu",
+        device=default_device(),
+        output_root=".",
+        amp_bf16=True,
         split="val",
         eval_k=5,
         train_k=5,
@@ -86,7 +89,7 @@ def parse_args():
     cfg.update(config)
     cfg.update({k: v for k, v in args.items() if v is not None})
     name = cfg["exp_id"]
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) or name.lower() == "eval":
+    if not valid_exp_id(name):
         parser.error("invalid or reserved experiment ID")
     for key in (
         "max_steps",
@@ -110,6 +113,12 @@ def parse_args():
         and not 0 < cfg["pretrain_minutes"] < cfg.get("budget_minutes", 0)
     ):
         parser.error("invalid pretraining budget")
+    if cfg.get("cfg_sweep"):
+        if cfg.get("sweep_k") or cfg["model"] != "strokeflow_ic":
+            parser.error("guidance sweeps require a single-K StrokeFlow experiment")
+        for pair in cfg["cfg_sweep"]:
+            if len(pair) != 2 or not all(math.isfinite(x) for x in pair):
+                parser.error("cfg_sweep expects pairs of finite text and style scales")
     if "max_steps" not in cfg and "budget_minutes" not in cfg:
         parser.error("provide a training budget or --max-steps")
     return cfg
@@ -136,6 +145,19 @@ def load_evaluators(cfg, splits):
     return htr, writer
 
 
+def synthetic_texts(samples):
+    texts = sorted(
+        {
+            s.text
+            for s in samples
+            if s.text.strip() and all(c in GLYPHS or c.isspace() for c in s.text)
+        }
+    )
+    if not texts:
+        raise ValueError("no training words supported by the synthetic generator")
+    return texts
+
+
 class TrainingPairs:
     """Draw disjoint same-writer pairs. Synthetic writers persist across batches."""
 
@@ -147,15 +169,7 @@ class TrainingPairs:
         self.groups = [group for group in groups.values() if len(group) > 1]
         if not self.groups:
             raise ValueError("no training writer has two words")
-        self.words = sorted(
-            {
-                s.text
-                for s in samples
-                if s.text.strip() and all(c in GLYPHS or c.isspace() for c in s.text)
-            }
-        )
-        if cfg["pretrain_synthetic_steps"] and not self.words:
-            raise ValueError("no training words supported by the synthetic generator")
+        self.words = synthetic_texts(samples) if cfg["pretrain_synthetic_steps"] else []
         self.writers = {}
         self.cfg = cfg
         seed = cfg["seed"]
@@ -230,16 +244,26 @@ class CachedPairs:
         self.size = cfg.get("micro_batch_size", cfg["batch_size"])
         self.pending = []
         self.rng = random.Random(cfg["seed"])
+        self.dropout = (
+            CharacterDropoutCurriculum(seed=cfg["seed"] + 1) if cfg["character_dropout"] else None
+        )
 
     def draw(self, synthetic, progress):
         rng = self.rng
-        if not self.pending:
-            rows, weights = rng.choices(self.buckets, self.weights)[0]
-            self.pending = rng.choices(rows, cum_weights=weights, k=self.size)
-        group, target, _ = self.pending.pop()
-        refs = [s for s in rng.sample(group, min(self.k + 1, len(group))) if s is not target][
-            : self.k
-        ]
+        for _ in range(100):
+            if not self.pending:
+                rows, weights = rng.choices(self.buckets, self.weights)[0]
+                self.pending = rng.choices(rows, cum_weights=weights, k=self.size)
+            group, target, _ = self.pending.pop()
+            refs = [s for s in rng.sample(group, min(self.k + 1, len(group))) if s is not target][
+                : self.k
+            ]
+            if self.dropout:
+                refs, target = self.dropout(refs, target, fraction=0.3 * min(1, progress * 2))
+            if refs:
+                break
+        else:
+            raise ValueError("character dropout exhausted cached references")
         return affine_pair(
             refs,
             target,
@@ -247,6 +271,29 @@ class CachedPairs:
             sx=rng.uniform(0.9, 1.1),
             sy=rng.uniform(0.9, 1.1),
         )
+
+
+def synthetic_pairs(samples, dataset, cfg, cap):
+    """Fit a reusable synthetic pool once, using only train transcripts and BRUSH stats."""
+    texts = synthetic_texts(samples)
+    rng = random.Random(cfg["seed"])
+    rows = []
+    writers = []
+    for i in range(cfg["pretrain_synthetic_writers"]):
+        writer = SyntheticWriterGenerator(cfg["seed"] + i)
+        writers.append(writer.writer_id)
+        for _ in range(cfg["train_k"] + 1):
+            sample = writer.generate(rng.choice(texts))
+            rows.append(
+                fit_stroke(
+                    sample,
+                    dataset.stats.representation,
+                    dataset.stats.w_bar,
+                    dataset.step,
+                    dataset.eps,
+                )
+            )
+    return CachedPairs(rows, {"train": writers}, cfg, cap)
 
 
 def cosine_lr(base, step, steps, warmup):
@@ -257,7 +304,7 @@ def cosine_lr(base, step, steps, warmup):
     return base * 0.5 * (1 + math.cos(math.pi * (step - warmup) / (steps - warmup)))
 
 
-def train(model, pairs, cfg, *, audit=None, on_log=None):
+def train(model, pairs, cfg, *, audit=None, on_log=None, pretrain_pairs=None):
     model.train()
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg["lr"], weight_decay=0.01)
     size = cfg["batch_size"]
@@ -268,12 +315,15 @@ def train(model, pairs, cfg, *, audit=None, on_log=None):
     pre_steps = cfg["pretrain_synthetic_steps"]
     if limit and pre_steps:
         pre_steps = min(pre_steps, limit // 2)
-    use_amp = cfg["device"] == "mps" and cfg["model"] == "strokeflow_ic"
-    fp16 = cfg.get("amp_fp16", False)
-    use_amp = use_amp and (fp16 or cfg.get("amp_bf16", True))
-    dtype = torch.float16 if fp16 else torch.bfloat16
+    device = cfg["device"]
+    mps_dtype = None
+    if cfg["model"] == "strokeflow_ic":
+        if cfg.get("amp_fp16"):
+            mps_dtype = torch.float16
+        elif cfg.get("amp_bf16", True):
+            mps_dtype = torch.bfloat16
     prepare = model.prepare_cached_batch if cfg.get("cache_dir") else model.prepare_batch
-    started = perf_counter()
+    started = timestamp(device)
     step = 0
     with ThreadPoolExecutor(max_workers=1) as pool:
         for synthetic in (True, False):
@@ -282,7 +332,8 @@ def train(model, pairs, cfg, *, audit=None, on_log=None):
             minutes = pre_minutes if synthetic else (total_minutes or 0) - pre_minutes
             steps = pre_steps if synthetic else (limit - step if limit else None)
             phase = "synthetic" if synthetic else "brush"
-            start = perf_counter()
+            source = pretrain_pairs if synthetic and pretrain_pairs is not None else pairs
+            start = timestamp(device)
             i = 0
             while steps is None or i < steps:
                 elapsed = perf_counter() - start
@@ -298,7 +349,7 @@ def train(model, pairs, cfg, *, audit=None, on_log=None):
                 log_step = i == 0 or (i + 1) % cfg["log_every"] == 0 or i + 1 == steps
                 logs = defaultdict(float)
                 micro_groups = [
-                    [pairs.draw(synthetic, progress) for _ in range(min(micro, size - off))]
+                    [source.draw(synthetic, progress) for _ in range(min(micro, size - off))]
                     for off in range(0, size, micro)
                 ]
                 next_fut = pool.submit(prepare, micro_groups[0])
@@ -307,8 +358,7 @@ def train(model, pairs, cfg, *, audit=None, on_log=None):
                     if idx + 1 < len(micro_groups):
                         next_fut = pool.submit(prepare, micro_groups[idx + 1])
                     n = len(group)
-                    ac = torch.autocast("mps", dtype=dtype) if use_amp else nullcontext()
-                    with ac:
+                    with autocast(device, cfg.get("amp_bf16", True), mps_dtype=mps_dtype):
                         terms = model.loss(batch)
                     (terms["loss"] * (n / size)).backward()
                     if log_step:
@@ -328,7 +378,7 @@ def train(model, pairs, cfg, *, audit=None, on_log=None):
                                 phase=phase,
                                 lr=optimizer.param_groups[0]["lr"],
                                 step=step,
-                                iterations_per_sec=i / (perf_counter() - start),
+                                iterations_per_sec=i / (timestamp(device) - start),
                                 **values,
                             ),
                             allow_nan=False,
@@ -337,13 +387,11 @@ def train(model, pairs, cfg, *, audit=None, on_log=None):
                     )
                 if audit and cfg.get("audit_every") and step % cfg["audit_every"] == 0:
                     # Evaluation re-seeds sampling. Preserve the training noise/window stream.
-                    devices = [0] if cfg["device"] == "mps" else []
+                    devices = [] if device == "cpu" else [0]
                     with torch.random.fork_rng(devices=devices, device_type=cfg["device"]):
                         audit(step)
                     model.train()
-    if cfg["device"] == "mps":
-        torch.mps.synchronize()
-    return step, perf_counter() - started
+    return step, timestamp(device) - started
 
 
 def evaluation_groups(manifest, allowed, lookup, k, cfg):
@@ -370,27 +418,34 @@ def evaluation_groups(manifest, allowed, lookup, k, cfg):
     return list(groups.values())[: cfg.get("max_eval_writers")]
 
 
-def score(model, groups, evaluators, cfg, adapt, train_time, grid):
+def score(model, groups, evaluators, cfg, adapt, train_time, grid, *, cache=None):
     htr, writer = evaluators
     cases, gallery, rows, indices = [], [], [], []
     infer_time = adapt_time = 0
+    device = cfg["device"]
+    bf16 = cfg.get("amp_bf16", True)
     model.eval()
     for i, (refs, targets) in enumerate(groups):
         gallery.extend(refs)
-        prompt = [align_reference(s, htr) for s in refs]
+        # LoRA repeatedly tokenizes each prompt. Reuse the exact fitted geometry
+        # for aligned samples, keeping raw references for the frozen evaluators.
+        prompt = [
+            cache[s.writer_id, s.sample_id]
+            if cache is not None and s.char_ids is not None
+            else align_reference(s, htr)
+            for s in refs
+        ]
         seed = cfg["seed"] + i
         torch.manual_seed(seed)
         context = (
-            adapt_writer_lora(model, prompt, steps=cfg.get("tta_steps", 50))
+            adapt_writer_lora(model, prompt, steps=cfg.get("tta_steps", 50), amp_bf16=bf16)
             if adapt
             else nullcontext()
         )
-        start = perf_counter()
+        start = timestamp(device)
         with context:
             if adapt:
-                if cfg["device"] == "mps":
-                    torch.mps.synchronize()
-                adapt_time += perf_counter() - start
+                adapt_time += timestamp(device) - start
             # Match the noise draws for the two arms, independent of adaptation.
             torch.manual_seed(seed + 100000)
             if grid and i < 6:
@@ -403,12 +458,13 @@ def score(model, groups, evaluators, cfg, adapt, train_time, grid):
                         appearance=AppearanceProfile(**refs[0].meta.get("appearance", {})),
                     )
                 )
-            start = perf_counter()
-            generated = model.sample_many(
-                prompt, [s.text for s in targets], **cfg.get("sampling", {})
-            )
+            start = timestamp(device)
+            with autocast(device, bf16):
+                generated = model.sample_many(
+                    prompt, [s.text for s in targets], **cfg.get("sampling", {})
+                )
             cases.extend(EvalCase(g, t) for g, t in zip(generated, targets, strict=True))
-            infer_time += perf_counter() - start
+            infer_time += timestamp(device) - start
     result = evaluate(
         cases, gallery, htr, writer, batch_size=cfg.get("eval_batch_size", 8), audit_indices=indices
     )
@@ -456,9 +512,11 @@ def plot_curve(curve, output):
 def main():
     cfg = parse_args()
     exp_id = cfg["exp_id"]
-    output = Path("outputs") / exp_id
-    checkpoint = Path("checkpoints") / exp_id
-    ledger = Path("experiments/ledger.jsonl")
+    configure_device(cfg["device"])
+    root = Path(cfg["output_root"])
+    output = root / "outputs" / exp_id
+    checkpoint = root / "checkpoints" / exp_id
+    ledger = root / "experiments/ledger.jsonl"
     if (
         output.exists()
         or checkpoint.exists()
@@ -471,6 +529,7 @@ def main():
     ):
         raise ValueError("experiment already exists, choose a new --exp-id")
     splits, lookup, manifests = load_frozen_dataset(cfg["data_dir"])
+    cfg["split_hash"] = splits["split_hash"]
     evaluators = load_evaluators(cfg, splits)
     split = cfg["split"]
     ks = cfg.get("sweep_k", [cfg["eval_k"]])
@@ -480,23 +539,22 @@ def main():
     vocab = CharVocab(train_data)
     generator = {"strokeflow_ic": StrokeFlowIC, "mdn_baseline": MDNBaseline}[cfg["model"]]
     options = cfg.get("model_args", {}).copy()
-    if cfg.get("cache_dir"):
-        if cfg["pretrain_synthetic_steps"] or cfg["character_dropout"]:
-            raise ValueError(
-                "cached runs use affine augmentation without synthetic or character dropout"
-            )
-        dataset = load_cache(cfg, splits)
+    dataset = load_cache(cfg, splits) if cfg.get("cache_dir") else None
+    if dataset is not None:
         options["stats"] = dataset.stats
     model = generator(vocab, **options).to(cfg["device"])
     print(
         f"{generator.__name__} parameters = {sum(p.numel() for p in model.parameters()):,}",
         flush=True,
     )
-    pairs = (
-        CachedPairs(dataset, splits, cfg, model.max_target_len)
-        if cfg.get("cache_dir")
-        else TrainingPairs(train_data, cfg)
-    )
+    pretrain_pairs = None
+    if dataset is None:
+        pairs = TrainingPairs(train_data, cfg)
+    else:
+        pairs = CachedPairs(dataset, splits, cfg, model.max_target_len)
+        if cfg["pretrain_synthetic_steps"] and cfg.get("max_steps", 2) > 1:
+            pretrain_pairs = synthetic_pairs(train_data, dataset, cfg, model.max_target_len)
+    score_arm = partial(score, model, cache=dataset)
     output.mkdir(parents=True)
     checkpoint.mkdir(parents=True)
     snapshot = output / "config.yaml"
@@ -504,10 +562,10 @@ def main():
 
     def audit(step):
         subset = [(refs, targets[:1]) for refs, targets in groups[ks[0]][:6]]
-        metrics = score(model, subset, evaluators, cfg, False, 0, output / f"audit_{step:06d}.png")
+        metrics = score_arm(subset, evaluators, cfg, False, 0, output / f"audit_{step:06d}.png")
         write_json(output / f"audit_{step:06d}.json", metrics)
 
-    steps, train_time = train(model, pairs, cfg, audit=audit)
+    steps, train_time = train(model, pairs, cfg, audit=audit, pretrain_pairs=pretrain_pairs)
     torch.save(
         dict(
             state_dict=model.state_dict(),
@@ -523,9 +581,9 @@ def main():
         curve = []
         primary = cfg["eval_k"] if cfg["eval_k"] in ks else ks[0]
         for k in ks:
-            icl = score(model, groups[k], evaluators, cfg, False, train_time, None)
-            lora = score(
-                model, groups[k], evaluators, cfg, True, train_time, grid if k == primary else None
+            icl = score_arm(groups[k], evaluators, cfg, False, train_time, None)
+            lora = score_arm(
+                groups[k], evaluators, cfg, True, train_time, grid if k == primary else None
             )
             curve.append(dict(k=k, icl=icl, lora=lora))
             write_json(output / "adaptation_curve.json", curve)
@@ -535,11 +593,31 @@ def main():
             for arm in ("icl", "lora"):
                 metrics.update({f"k{row['k']}_{arm}_{key}": v for key, v in row[arm].items()})
     else:
-        metrics = score(model, groups[ks[0]], evaluators, cfg, False, train_time, grid)
+        metrics = score_arm(groups[ks[0]], evaluators, cfg, False, train_time, grid)
+        if cfg.get("cfg_sweep"):
+            sampling = cfg["sampling"]
+            primary = (sampling["cfg_text"], sampling["cfg_style"])
+            results = {primary: metrics.copy()}
+            for text, style in cfg["cfg_sweep"]:
+                if (text, style) not in results:
+                    variant = cfg | {"sampling": dict(sampling, cfg_text=text, cfg_style=style)}
+                    results[text, style] = score_arm(
+                        groups[ks[0]], evaluators, variant, False, train_time, None
+                    )
+            for (text, style), values in results.items():
+                metrics.update({f"cfg_{text:g}_{style:g}_{k}": v for k, v in values.items()})
     write_json(output / "metrics.json", metrics)
     if not cfg["no_ledger"]:
         commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-        append_ledger_row(exp_id, commit, snapshot, splits["split_hash"], metrics, grid, ledger)
+        append_ledger_row(
+            exp_id,
+            commit,
+            snapshot.relative_to(root),
+            splits["split_hash"],
+            metrics,
+            grid.relative_to(root),
+            ledger,
+        )
     print(json.dumps(metrics, allow_nan=False))
 
 

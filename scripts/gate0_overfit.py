@@ -10,6 +10,7 @@ import torch
 from handwriting.data.brush import load_frozen_dataset
 from handwriting.eval.online_htr import CharVocab
 from handwriting.model import StrokeFlowIC
+from handwriting.runtime import DEVICES, configure_device, default_device
 from run_experiment import ROOT, load_cache, load_evaluators, read_config, score, train, write_json
 
 
@@ -62,23 +63,24 @@ def main():
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument(
         "--device",
-        choices=["mps", "cpu"],
-        default="mps" if torch.backends.mps.is_available() else "cpu",
+        choices=DEVICES,
+        default=default_device(),
     )
+    parser.add_argument("--amp-bf16", action=argparse.BooleanOptionalAction)
     parser.add_argument("--steps", type=int, default=400)
     parser.add_argument("--samples", type=int, default=64)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--nfe", type=int, default=32)
     parser.add_argument("--solver", choices=("midpoint", "euler"), default="midpoint")
-    parser.add_argument(
-        "--timestep-sampling", choices=("logit_normal", "uniform"), default=None
-    )
+    parser.add_argument("--timestep-sampling", choices=("logit_normal", "uniform"), default=None)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
     if min(args.steps, args.samples, args.batch_size, args.lr, args.nfe) <= 0:
         parser.error("positive budgets required")
     cfg = read_config(args.config or ROOT / f"configs/exp_002_{args.representation}.yaml")
+    if args.amp_bf16 is not None:
+        cfg["amp_bf16"] = args.amp_bf16
     options = cfg["model_args"].copy()
     name = options["representation"]
     output = args.output_dir or Path("outputs") / f"gate0_{name}"
@@ -97,6 +99,7 @@ def main():
         pretrain_synthetic_steps=0,
         sampling=dict(nfe=args.nfe, solver=args.solver, cfg_text=1.0, cfg_style=1.0),
     )
+    configure_device(args.device)
     torch.manual_seed(args.seed)
     splits, lookup, _ = load_frozen_dataset(args.data_dir)
     evaluators = load_evaluators(cfg, splits)

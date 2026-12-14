@@ -11,9 +11,9 @@ from .conditioning import ConditionedGenerator
 
 
 def _rotate(x, cos, sin):
-    a, b = x.chunk(2, -1)
-    cos, sin = cos.to(x.dtype), sin.to(x.dtype)
-    return torch.cat((a * cos - b * sin, b * cos + a * sin), -1)
+    # Rotate in fp32, then match the value dtype for fused attention.
+    a, b = x.float().chunk(2, -1)
+    return torch.cat((a * cos - b * sin, b * cos + a * sin), -1).to(x.dtype)
 
 
 class Attention(nn.Module):
@@ -50,7 +50,8 @@ class Block(nn.Module):
         self.down = nn.Linear(hidden, d)
 
     def forward(self, x, condition, valid, rope, reference_kv=None):
-        a, b, g, c, d, h = (condition + self.offset).to(x.dtype).unbind(1)
+        x = x.float()
+        a, b, g, c, d, h = (condition + self.offset).unbind(1)
         attention = self.attn(
             torch.addcmul(a[:, None], self.norm1(x), 1 + b[:, None]),
             valid,
@@ -232,7 +233,7 @@ class StrokeFlowIC(ConditionedGenerator):
             # Compute prompt keys and values once for all blocks. Each block still
             # attends to the entire prompt and the evolving noisy target.
             b, n, _ = prefix.shape
-            kv = self.ref_kv(prefix).reshape(b, n, 2, self.heads, -1)
+            kv = self.ref_kv(prefix.float()).reshape(b, n, 2, self.heads, -1)
             k, v = kv.permute(2, 0, 3, 1, 4).unbind()
             reference_kv = _rotate(k, *(a[:, :, :n] for a in rope)), v
             rope = tuple(a[:, :, n:] for a in rope)
@@ -240,13 +241,17 @@ class StrokeFlowIC(ConditionedGenerator):
         else:
             x = torch.cat((prefix, target), 1)
         times = t.reshape(-1, 1) * self.time_freq
-        c = self.time_embed(torch.cat((times.cos(), times.sin()), -1)) + self.style_proj(ctx.style)
-        modulation = self.modulate(F.silu(c.float())).float().reshape(len(x), 6, -1)
+        # Casting low-precision projection outputs back to float loses precision.
+        with torch.autocast(x.device.type, enabled=False):
+            c = self.time_embed(torch.cat((times.cos(), times.sin()), -1))
+            c = c + self.style_proj(ctx.style.float())
+            modulation = self.modulate(F.silu(c)).reshape(len(x), 6, -1)
         for block in self.blocks:
             x = block(x, modulation, valid, rope, reference_kv)
-        hidden = self.norm(x[:, -mask.size(1) :])
-        logits = None if self.pen is None else self.pen(hidden).squeeze(-1).float()
-        return self.velocity(hidden).float(), logits
+        with torch.autocast(x.device.type, enabled=False):
+            hidden = self.norm(x[:, -mask.size(1) :].float())
+            logits = None if self.pen is None else self.pen(hidden).squeeze(-1)
+            return self.velocity(hidden), logits
 
     def _flow_terms(self, error, x1, t, mask, pen):
         # v_blind = -xt/(1-t), so its residual is exactly -x1/(1-t).

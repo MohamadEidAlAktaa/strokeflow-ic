@@ -1,0 +1,4 @@
+extends: exp_002_r2_abs.yaml
+exp_id: exp_007_on_abs
+model_args:
+  moment_loss_weight: 0.1

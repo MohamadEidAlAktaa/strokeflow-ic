@@ -1,0 +1,4 @@
+extends: exp_002_r2_abs.yaml
+exp_id: exp_006_synth_abs
+pretrain_synthetic_steps: 1500
+pretrain_synthetic_writers: 256

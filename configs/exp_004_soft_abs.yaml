@@ -1,0 +1,4 @@
+extends: exp_002_r2_abs.yaml
+exp_id: exp_004_soft_abs
+model_args:
+  alignment: soft_gaussian

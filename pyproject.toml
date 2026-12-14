@@ -9,7 +9,7 @@ description = "Writer-disjoint handwriting data and stroke representations"
 requires-python = ">=3.10"
 dependencies = [
     "torch", "numpy", "scipy", "einops", "scikit-learn", "pymupdf",
-    "pillow", "matplotlib", "pyyaml", "svgwrite", "pytest",
+    "pillow", "matplotlib", "pyyaml", "svgwrite", "pytest", "modal>=1.4,<1.5",
 ]
 
 [tool.setuptools.packages.find]
@@ -17,7 +17,7 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "scripts"]
 
 [tool.ruff]
 line-length = 100
