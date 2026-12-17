@@ -1,0 +1,24 @@
+extends: v3_main_45m_cvl.yaml
+exp_id: v3_large_90m_cvl
+model_args:
+  d: 640
+  depth: 16
+  heads: 10
+  style_width: 320
+  style_dim: 160
+  max_ref_len: 1024
+  max_seq_len: 1536
+  text_encoder_layers: 3
+  word_boundary_embed: true
+  static_reference: true
+  prefix_lm_mask: false
+  boundary_jitter: 0.08
+max_steps: 50000
+batch_size: 64
+micro_batch_size: 32
+lr: 0.00025
+warmup_steps: 1500
+train_k_min: 1
+train_k_max: 20
+save_every: 5000
+audit_every: 2500
