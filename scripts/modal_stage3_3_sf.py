@@ -11,8 +11,10 @@ Strict hygiene:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import re
 import shutil
 import sys
 import time
@@ -86,26 +88,96 @@ torch_image = (
 )
 
 
+def _manifest_full_hash(manifest: dict, selected_lines: list[dict] | None = None) -> str:
+    """Deterministic SHA-256 over ordered writers, refs (with trocr_text), gallery, targets, and optional lines."""
+    h = hashlib.sha256()
+    payload = {
+        "writers": manifest["writers"],
+        "refs": [(int(r["idx"]), int(r["writer_id"]), str(r.get("trocr_text", ""))) for r in manifest["refs"]],
+        "gallery": [(int(g["idx"]), int(g["writer_id"]), str(g["gt_text"])) for g in manifest["gallery"]],
+        "targets": [(int(t["idx"]), int(t["writer_id"]), str(t["gt_text"])) for t in manifest["targets"]],
+    }
+    if selected_lines is not None:
+        payload["lines"] = [(int(it["writer_id"]), str(it["stem"]), str(it["gt_text"])) for it in selected_lines]
+    h.update(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    return h.hexdigest()
+
+
+def _ckpt_identity(ckpt_path: str) -> dict:
+    p = Path(ckpt_path)
+    st = p.stat()
+    return {"path": str(p), "size": int(st.st_size), "mtime_ns": int(st.st_mtime_ns)}
+
+
+def _run_fingerprint(meta: dict) -> str:
+    return hashlib.sha256(json.dumps(meta, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:24]
+
+
+def _hwd_patch_stats(imgs, hwd_m):
+    """Extract both per-image mean VGG-16 features and exact (patch_sum, patch_count) matching official HWDScore."""
+    import torch
+    from PIL import Image
+
+    means, psums, pcnts = [], [], []
+    with torch.no_grad():
+        for im in imgs:
+            rgb = im.convert("RGB")
+            if rgb.width < 4 or rgb.height < 4:
+                rgb = Image.new("RGB", (max(32, rgb.width), max(32, rgb.height)), (255, 255, 255))
+            x = hwd_m.transforms(rgb).unsqueeze(0).to("cuda")
+            if x.shape[-1] < 32:
+                x = torch.nn.functional.pad(x, (0, 32 - x.shape[-1]), value=1.0)
+            feat = hwd_m.backbone.model(x)[0].float().cpu()  # (T_patches, 512)
+            means.append(feat.mean(dim=0))
+            psums.append(feat.sum(dim=0))
+            pcnts.append(int(feat.shape[0]))
+    return torch.stack(means, dim=0), torch.stack(psums, dim=0), torch.tensor(pcnts, dtype=torch.long)
+
+
 def _skeleton_fallback_strokes(pil_img, max_pts_total: int = 360):
-    """Deterministic skeleton centerline fallback when InkSight stalls/returns empty."""
+    """Deterministic skeleton centerline fallback strictly within the single given image."""
     import numpy as np
+    from PIL import Image
+    from handwriting.eval.amr import _otsu_threshold
     from handwriting.ingest.photo_derender import _binarize, _rgb, skeleton_strokes
 
     rgb = _rgb(pil_img)
+    gray = np.asarray(Image.fromarray(rgb).convert("L"), dtype=np.float32)
     mask = _binarize(rgb)
-    if not mask.any():
+    if mask.sum() < 2 and float(gray.max() - gray.min()) >= 5.0:
+        # Adaptive local-contrast threshold can drop tiny/low-contrast IAM crops; fall back to Otsu, then dark percentile.
+        thr = _otsu_threshold(gray.astype(np.uint8))
+        mask = gray < thr
+        if mask.sum() < 2:
+            mask = gray <= float(np.percentile(gray, 15))
+    if mask.sum() < 2:
         return []
     raw = [np.asarray(s[:, :2], dtype=np.float32) for s in skeleton_strokes(mask) if len(s) >= 2]
     if not raw:
         ys, xs = np.nonzero(mask)
         if len(xs) >= 2:
-            raw = [np.column_stack([xs[:: max(1, len(xs) // 40)], ys[:: max(1, len(ys) // 40)]]).astype(np.float32)]
+            order = np.argsort(xs, kind="stable")
+            stride = max(1, len(order) // 80)
+            sel = order[::stride]
+            if len(sel) < 2:
+                sel = order[[0, -1]]
+            raw = [np.column_stack([xs[sel], ys[sel]]).astype(np.float32)]
         else:
             return []
     total = sum(len(s) for s in raw)
     if total > max_pts_total:
         stride = max(2, math.ceil(total / max_pts_total))
         raw = [s[::stride] if len(s) > stride else s[[0, -1]] for s in raw]
+    # Hard-cap even if hundreds of 2-point fragments exist, keeping longest strokes first so sum(len) <= 400 < 480.
+    if sum(len(s) for s in raw) > 400:
+        raw.sort(key=len, reverse=True)
+        capped, acc = [], 0
+        for s in raw:
+            if acc + len(s) > 400 and capped:
+                break
+            capped.append(s)
+            acc += len(s)
+        raw = capped
     # Sort strokes roughly left-to-right by starting x
     raw.sort(key=lambda s: float(s[:, 0].min()))
     return raw
@@ -237,15 +309,21 @@ def _get_writer_pool(r_idxs, ref_cache, ref_is_fallback):
 
 
 def _concat_geometries_horizontal(geoms, space_gap: float = 1.05):
-    """Concatenate y-up (N, 3) [x, y, lift] geometries along shared canonical baseline y=0."""
+    """Concatenate y-up (N, 3) [x, y, lift] geometries along shared canonical baseline y=0.
+    Returns (geom_or_None, n_empty_segments)."""
     import numpy as np
 
     parts = []
+    n_empty = 0
     cur_max_x = None
     for g in geoms:
         if g is None or len(g) == 0:
+            n_empty += 1
             continue
         p = np.asarray(g, dtype=np.float32).copy()
+        if not np.isfinite(p[:, :2]).all():
+            n_empty += 1
+            continue
         if cur_max_x is not None:
             p[:, 0] += cur_max_x + space_gap - float(p[:, 0].min())
         else:
@@ -254,8 +332,8 @@ def _concat_geometries_horizontal(geoms, space_gap: float = 1.05):
         cur_max_x = float(p[:, 0].max())
         parts.append(p)
     if not parts:
-        return np.zeros((2, 3), dtype=np.float32)
-    return np.concatenate(parts, axis=0)
+        return None, n_empty
+    return np.concatenate(parts, axis=0), n_empty
 
 
 def _split_line_text(text: str, max_chars: int = 44) -> list[str]:
@@ -281,7 +359,7 @@ def _render_pair(geom, prof, seed: int, pad_amr: int = 2, pad_neu: int = 4):
     from handwriting.eval.amr import render_amr
     from handwriting.eval.renderer import render_neutral
 
-    if geom is None or len(geom) < 2:
+    if geom is None or len(geom) < 2 or not __import__("numpy").isfinite(geom[:, :2]).all() or float(__import__("numpy").ptp(geom[:, :2])) < 1e-6:
         blank = Image.new("RGB", (32, 64), (255, 255, 255))
         return blank, blank, True
     amr_im = Image.fromarray(render_amr(geom, prof, height=64, pad=pad_amr, supersample=4, seed=seed))
@@ -310,6 +388,7 @@ def run_sf_words_seed(
     lora_anchor: float = 0.5,
     lora_prior: float = 0.05,
     save_samples: bool = True,
+    write_gallery: bool = False,
 ) -> dict:
     """Evaluate one seed of a StrokeFlow-IC checkpoint on fresh49 words across K, both neutral and AMR-0.72, ICL and optional LoRA."""
     import numpy as np
@@ -343,34 +422,70 @@ def run_sf_words_seed(
     eff_max_refs = max_refs if max_refs > 0 else (15 if max_ref_len >= 1024 else 10)
     sampling = dict(solver=solver, nfe=nfe, cfg_text=cfg_text, cfg_style=cfg_style, style_cfg_interval=None, decode_guardrails=False)
     vocab_set = set(model.vocab.ids.keys())
+    m_hash = _manifest_full_hash(manifest)
+    ckpt_id = _ckpt_identity(ckpt_path)
 
-    # Check if all requested tags are already cached
+    def _expected_fp(k: int, use_lora: bool, rend: str) -> str:
+        meta = {
+            "kind": "words", "label": label, "ckpt": ckpt_id, "k": k, "seed": seed,
+            "use_lora": use_lora, "renderer": rend, "cfg": [cfg_text, cfg_style],
+            "nfe": nfe, "solver": solver, "max_refs": eff_max_refs, "nib_scale": nib_scale,
+            "manifest_full_hash": m_hash, "schema_v": 2,
+        }
+        if use_lora:
+            meta["lora"] = {"targets": list(lora_targets), "rank": lora_rank, "steps": lora_steps, "lr": lora_lr, "anchor": lora_anchor, "prior": lora_prior}
+        return _run_fingerprint(meta)
+
+    def _load_valid_cache(cp: Path, fp: str):
+        if not cp.exists():
+            return None
+        d = torch.load(cp, map_location="cpu", weights_only=False)
+        if d.get("summary", {}).get("run_fingerprint") != fp:
+            print(f"Cache fingerprint mismatch for {cp.name}; recomputing.", flush=True)
+            return None
+        return d["summary"]
+
+    # Check if all requested tags are already cached with matching fingerprints
     plan = []
     for k in ks:
         for use_lora in ([False, True] if k in run_lora_ks else [False]):
             mstr = "lora" if use_lora else "icl"
             tag_a = f"{label}_{mstr}_amr072__k{k}__s{seed}"
             tag_n = f"{label}_{mstr}_neutral__k{k}__s{seed}"
-            plan.append((k, use_lora, mstr, tag_a, tag_n))
+            plan.append((k, use_lora, mstr, tag_a, tag_n, _expected_fp(k, use_lora, "amr072"), _expected_fp(k, use_lora, "neutral")))
 
     results = {}
-    if all((cdir / f"{ta}.pt").exists() and (cdir / f"{tn}.pt").exists() for _, _, _, ta, tn in plan):
-        for _, _, _, ta, tn in plan:
-            results[ta] = torch.load(cdir / f"{ta}.pt", map_location="cpu", weights_only=False)["summary"]
-            results[tn] = torch.load(cdir / f"{tn}.pt", map_location="cpu", weights_only=False)["summary"]
-        print(f"[{label} s={seed}] All {len(results)} word caches hit!", flush=True)
+    all_hit = True
+    for _, _, _, ta, tn, fpa, fpn in plan:
+        sa_c = _load_valid_cache(cdir / f"{ta}.pt", fpa)
+        sn_c = _load_valid_cache(cdir / f"{tn}.pt", fpn)
+        if sa_c is None or sn_c is None:
+            all_hit = False
+            break
+        results[ta] = sa_c
+        results[tn] = sn_c
+    if all_hit and plan:
+        print(f"[{label} s={seed}] All {len(results)} word caches hit (fingerprint verified)!", flush=True)
         return {"results": results, "ref_pool_stats": {"cached": True}}
+    results = {}
 
     ref_cache, ref_is_fallback, ref_pool_stats = _build_fresh49_ref_pool(manifest, jpegs, strokes, model.stats, model.vocab)
     hwd_m, bfid_m, proc, trocr, dp_enc = _load_common_scorers()
     real_ds, galleries = _setup_real_and_galleries(manifest, jpegs, strokes, hwd_m, dp_enc, nib_scale=nib_scale)
 
-    # Save galleries once for offline bootstrap without recomputing (unique tmp avoids multi-seed race)
+    # Only the designated producer writes galleries.pt (bound to full manifest hash & nib_scale) to avoid concurrent races
     gpath = cdir / "galleries.pt"
-    if not gpath.exists():
-        tmp = cdir / f"galleries.{seed}.pt.tmp"
-        torch.save({"writers": writers, **galleries}, tmp)
-        tmp.replace(gpath)
+    if write_gallery:
+        need_write = True
+        if gpath.exists():
+            gd = torch.load(gpath, map_location="cpu", weights_only=False)
+            if gd.get("manifest_full_hash") == m_hash and gd.get("nib_scale") == nib_scale and gd.get("writers") == writers:
+                need_write = False
+        if need_write:
+            tmp = cdir / f"galleries.{seed}.pt.tmp"
+            torch.save({"writers": writers, "manifest_full_hash": m_hash, "nib_scale": nib_scale, **galleries}, tmp)
+            tmp.replace(gpath)
+            vol.commit()
 
     # Precompute AMR profiles per (writer, k)
     profs = {}
@@ -381,12 +496,13 @@ def run_sf_words_seed(
             p = estimate_amr_profile(r_ims, target_height=64)
             profs[(w, k)] = replace(p, nib_width_px=max(1.0, p.nib_width_px * nib_scale), nib_rel_xheight=p.nib_rel_xheight * nib_scale)
 
-    for k, use_lora, mstr, tag_a, tag_n in plan:
+    for k, use_lora, mstr, tag_a, tag_n, fpa, fpn in plan:
         cp_a, cp_n = cdir / f"{tag_a}.pt", cdir / f"{tag_n}.pt"
-        if cp_a.exists() and cp_n.exists():
-            results[tag_a] = torch.load(cp_a, map_location="cpu", weights_only=False)["summary"]
-            results[tag_n] = torch.load(cp_n, map_location="cpu", weights_only=False)["summary"]
-            print(f"Cached {tag_a}: HWD={results[tag_a]['hwd']} CER={results[tag_a]['cer']}", flush=True)
+        sa_c, sn_c = _load_valid_cache(cp_a, fpa), _load_valid_cache(cp_n, fpn)
+        if sa_c is not None and sn_c is not None:
+            results[tag_a] = sa_c
+            results[tag_n] = sn_c
+            print(f"Cached {tag_a}: HWD={sa_c['hwd']} CER={sa_c['cer']}", flush=True)
             continue
 
         t0 = time.perf_counter()
@@ -395,8 +511,9 @@ def run_sf_words_seed(
         adapt_times = []
         gen_time_s = 0.0
         gen_chars = 0
-        total_missing = total_sk_fb = total_pool_fb = total_oov_tgt = 0
+        total_missing = total_sk_fb = total_budget_empty = total_failed_prompts = total_oov_tgt = 0
         writers_with_fb = []
+        writers_budget_empty = []
         lora_skipped = 0
 
         for w in writers:
@@ -405,17 +522,27 @@ def run_sf_words_seed(
             pool, n_miss, n_fb, lora_pool = _get_writer_pool(r_idxs, ref_cache, ref_is_fallback)
             total_missing += n_miss
             total_sk_fb += n_fb
-            if not pool:
-                # Deterministic fallback to earliest valid ref in writer's 50-ref pool
-                for i in r_all:
-                    if ref_cache.get(i) is not None:
-                        pool.append(ref_cache[i])
-                        total_pool_fb += 1
-                        break
-            if not pool:
-                raise RuntimeError(f"Zero valid refs for writer {w} even after fallback")
             if n_miss or n_fb:
                 writers_with_fb.append(int(w))
+            t_idxs = manifest["writer_map"][str(w)]["targets"]
+            if not pool:
+                # STRICT K-budget: NEVER peek beyond r_all[:k]! Emit explicit failed blank generations.
+                total_budget_empty += 1
+                writers_budget_empty.append(int(w))
+                blank = Image.new("RGB", (32, 64), (255, 255, 255))
+                for ti_pos, tidx in enumerate(t_idxs):
+                    gt = tgt_lookup[tidx]["gt_text"]
+                    eff_k_prefix.append(0)
+                    eff_k_style.append(0)
+                    total_failed_prompts += 1
+                    amr_recs.append((w, tidx, gt, blank, True))
+                    neu_recs.append((w, tidx, gt, blank, True))
+                    if save_samples and seed == 42 and w in showcase_writers and ti_pos < 2:
+                        (sdir / tag_a).mkdir(parents=True, exist_ok=True)
+                        (sdir / tag_n).mkdir(parents=True, exist_ok=True)
+                        blank.save(sdir / tag_a / f"w{w:04d}_t{tidx}.png")
+                        blank.save(sdir / tag_n / f"w{w:04d}_t{tidx}.png")
+                continue
 
             if use_lora and len(lora_pool) >= 2:
                 torch.manual_seed(seed * 10000 + w * 13 + k)
@@ -438,7 +565,6 @@ def run_sf_words_seed(
                 ctx = nullcontext()
 
             prof = profs[(w, k)]
-            t_idxs = manifest["writer_map"][str(w)]["targets"]
             with ctx:
                 if t_ad is not None:
                     torch.cuda.synchronize()
@@ -490,10 +616,14 @@ def run_sf_words_seed(
             "chars_per_sec": round(gen_chars / max(1e-6, gen_time_s), 1),
             "n_ref_skeleton_fb": total_sk_fb,
             "n_ref_missing": total_missing,
-            "n_ref_pool_fb": total_pool_fb,
+            "n_budget_empty_pool_writers": total_budget_empty,
+            "writers_budget_empty": writers_budget_empty,
+            "n_failed_prompts": total_failed_prompts,
             "n_writers_with_fb": len(writers_with_fb),
             "writers_with_fb": writers_with_fb,
             "n_oov_tgt_chars": total_oov_tgt,
+            "manifest_full_hash": m_hash,
+            "ckpt_identity": ckpt_id,
             "elapsed_s": round(time.perf_counter() - t0, 1),
         }
         if use_lora:
@@ -508,11 +638,11 @@ def run_sf_words_seed(
 
         sa = _score_word_records(
             tag_a, amr_recs, real_ds, galleries, writers, hwd_m, bfid_m, proc, trocr, dp_enc, real_cer, real_cer_s, cp_a,
-            extra=dict(common_extra, variant=f"{label}_{mstr}_amr072", renderer="amr072", nib_scale=nib_scale),
+            extra=dict(common_extra, variant=f"{label}_{mstr}_amr072", renderer="amr072", nib_scale=nib_scale, run_fingerprint=fpa),
         )
         sn = _score_word_records(
             tag_n, neu_recs, real_ds, galleries, writers, hwd_m, bfid_m, proc, trocr, dp_enc, real_cer, real_cer_s, cp_n,
-            extra=dict(common_extra, variant=f"{label}_{mstr}_neutral", renderer="neutral"),
+            extra=dict(common_extra, variant=f"{label}_{mstr}_neutral", renderer="neutral", run_fingerprint=fpn),
         )
         results[tag_a] = sa
         results[tag_n] = sn
@@ -558,6 +688,7 @@ def run_sf_lines(
     lora_anchor: float = 0.5,
     lora_prior: float = 0.05,
     save_samples: bool = True,
+    write_gallery: bool = False,
 ) -> dict:
     """Evaluate StrokeFlow-IC on the 355 strictly ref+gallery-disjoint official aimagelab/HWD iam_lines."""
     import editdistance
@@ -621,13 +752,18 @@ def run_sf_lines(
     ref_cache, ref_is_fallback, ref_pool_stats = _build_fresh49_ref_pool(manifest, jpegs, strokes, model.stats, model.vocab)
     hwd_m, bfid_m, proc, trocr, _ = _load_common_scorers()
 
-    # Reference line VGG-16 features for writer-level paired bootstrap HWD
-    ref_hwd_path = cdir / "lines_hwd_f__reference.pt"
+    # Reference line VGG-16 features + exact patch sums/counts (for exact patch-weighted HWD bootstrap)
+    m_hash = _manifest_full_hash(manifest, selected_lines)
+    ckpt_id = _ckpt_identity(ckpt_path)
+    ref_hwd_path = cdir / "lines_hwd_patch__reference.pt"
     if ref_hwd_path.exists():
-        ref_hwd_f = torch.load(ref_hwd_path, map_location="cpu", weights_only=False)["hwd_f"].float()
+        rd = torch.load(ref_hwd_path, map_location="cpu", weights_only=False)
+        ref_hwd_f, ref_psum, ref_pcnt = rd["hwd_f"].float(), rd["psum"].float(), rd["pcnt"].long()
     else:
-        ref_hwd_f = _hwd_features(ref_imgs, hwd_m)
-        torch.save({"hwd_f": ref_hwd_f.half(), "wids": [int(it["writer_id"]) for it in selected_lines]}, ref_hwd_path)
+        ref_hwd_f, ref_psum, ref_pcnt = _hwd_patch_stats(ref_imgs, hwd_m)
+        tmp = ref_hwd_path.with_suffix(".pt.tmp")
+        torch.save({"hwd_f": ref_hwd_f.half(), "psum": ref_psum.half(), "pcnt": ref_pcnt, "wids": [int(it["writer_id"]) for it in selected_lines], "manifest_full_hash": m_hash}, tmp)
+        tmp.replace(ref_hwd_path)
     ref_wids = [int(it["writer_id"]) for it in selected_lines]
 
     profs = {}
@@ -637,6 +773,18 @@ def run_sf_lines(
             r_ims = [Image.open(BytesIO(jpegs[i])).convert("RGB") for i in r_all[:k]]
             p = estimate_amr_profile(r_ims, target_height=64)
             profs[(w, k)] = replace(p, nib_width_px=max(1.0, p.nib_width_px * nib_scale), nib_rel_xheight=p.nib_rel_xheight * nib_scale)
+
+    def _line_fp(k: int, seed: int, use_lora: bool, lmode: str, rend: str) -> str:
+        meta = {
+            "kind": "lines", "label": label, "ckpt": ckpt_id, "k": k, "seed": seed,
+            "use_lora": use_lora, "line_mode": lmode, "renderer": rend,
+            "cfg": [cfg_text, cfg_style], "nfe": nfe, "solver": solver, "max_refs": eff_max_refs,
+            "max_chunk_chars": max_chunk_chars, "space_gap": space_gap, "nib_scale": nib_scale,
+            "manifest_full_hash": m_hash, "schema_v": 2,
+        }
+        if use_lora:
+            meta["lora"] = {"targets": list(lora_targets), "rank": lora_rank, "steps": lora_steps, "lr": lora_lr, "anchor": lora_anchor, "prior": lora_prior}
+        return _run_fingerprint(meta)
 
     results = {}
     for k in line_ks:
@@ -650,18 +798,32 @@ def run_sf_lines(
                     ("wordcomp", "amr072"): f"lines__{label}_{mstr}_wordcomp_amr072__k{k}__s{seed}",
                     ("wordcomp", "neutral"): f"lines__{label}_{mstr}_wordcomp_neutral__k{k}__s{seed}",
                 }
-                if all((cdir / f"{tg}.pt").exists() for tg in tags.values()):
-                    for tg in tags.values():
-                        results[tg] = torch.load(cdir / f"{tg}.pt", map_location="cpu", weights_only=False)["summary"]
-                        print(f"Cached {tg}: HWD={results[tg]['hwd']} CER={results[tg]['cer']}", flush=True)
+                fps = {key: _line_fp(k, seed, use_lora, key[0], key[1]) for key in tags}
+                cached_ok = {}
+                for key, tg in tags.items():
+                    cp = cdir / f"{tg}.pt"
+                    if cp.exists():
+                        d = torch.load(cp, map_location="cpu", weights_only=False)
+                        if d.get("summary", {}).get("run_fingerprint") == fps[key]:
+                            cached_ok[tg] = d["summary"]
+                if len(cached_ok) == len(tags):
+                    for tg, sm in cached_ok.items():
+                        results[tg] = sm
+                        print(f"Cached {tg}: HWD={sm['hwd']} CER={sm['cer']}", flush=True)
                     continue
 
                 t0 = time.perf_counter()
                 imgs_map = {key: {} for key in tags}
+                blanks_map = {key: {} for key in tags}
                 n_lines_split = 0
                 n_chunks_total = 0
                 n_words_total = 0
+                n_empty_seg_direct = 0
+                n_empty_seg_wc = 0
                 n_oov_chars = 0
+                n_budget_empty = 0
+                lora_skipped = 0
+                eff_k_prefix_d, eff_k_prefix_wc, eff_k_style = [], [], []
                 adapt_times = []
                 gen_s_direct = gen_s_wordcomp = 0.0
                 total_chars = 0
@@ -670,10 +832,15 @@ def run_sf_lines(
                     r_all = manifest["writer_map"][str(w)]["refs"]
                     pool, _, _, lora_pool = _get_writer_pool(r_all[:k], ref_cache, ref_is_fallback)
                     if not pool:
-                        for i in r_all:
-                            if ref_cache.get(i) is not None:
-                                pool.append(ref_cache[i])
-                                break
+                        # STRICT K-budget: NEVER peek beyond r_all[:k]!
+                        n_budget_empty += 1
+                        blank = Image.new("RGB", (32, 64), (255, 255, 255))
+                        for it in lines_by_w[w]:
+                            for key in tags:
+                                imgs_map[key][it["stem"]] = blank
+                                blanks_map[key][it["stem"]] = True
+                            eff_k_style.append(0)
+                        continue
                     if use_lora and len(lora_pool) >= 2:
                         torch.manual_seed(seed * 10000 + w * 13 + k)
                         t_ad = time.perf_counter()
@@ -689,6 +856,8 @@ def run_sf_lines(
                             amp_bf16=True,
                         )
                     else:
+                        if use_lora:
+                            lora_skipped += 1
                         t_ad = None
                         ctx = nullcontext()
 
@@ -702,6 +871,7 @@ def run_sf_lines(
                             stem = it["stem"]
                             n_oov_chars += sum(1 for c in gt if c not in vocab_set)
                             total_chars += len(gt)
+                            eff_k_style.append(len(pool))
                             base_seed = seed * 1000000 + w * 1000 + li * 37
 
                             # (A) Direct full-line (clean midpoint space split if len > max_chunk_chars)
@@ -718,16 +888,20 @@ def run_sf_lines(
                                     pool, ch_txt, max_tokens=max_ref_len, max_refs=eff_max_refs, token_len_fn=lambda s: len(s.pen), allow_overflow=True
                                 )
                                 chosen = [pool[i] for i in sel] if sel else pool[:eff_max_refs]
+                                eff_k_prefix_d.append(len(chosen))
                                 torch.manual_seed(base_seed + ci)
                                 with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
                                     gs = model.sample_many(chosen, [ch_txt], style_refs=pool, **sampling)[0]
                                 c_geoms.append(gs.geometry)
                             torch.cuda.synchronize()
                             gen_s_direct += time.perf_counter() - td0
-                            d_geom = _concat_geometries_horizontal(c_geoms, space_gap=space_gap)
-                            d_amr, d_neu, _ = _render_pair(d_geom, prof, seed=base_seed, pad_amr=4, pad_neu=4)
+                            d_geom, ne_d = _concat_geometries_horizontal(c_geoms, space_gap=space_gap)
+                            n_empty_seg_direct += ne_d
+                            d_amr, d_neu, d_blk = _render_pair(d_geom, prof, seed=base_seed, pad_amr=4, pad_neu=4)
                             imgs_map[("direct", "amr072")][stem] = d_amr
                             imgs_map[("direct", "neutral")][stem] = d_neu
+                            blanks_map[("direct", "amr072")][stem] = d_blk
+                            blanks_map[("direct", "neutral")][stem] = d_blk
 
                             # (B) Word-composition (matching DiffusionPen official iam_lines protocol)
                             w_tokens = gt.split()
@@ -739,16 +913,20 @@ def run_sf_lines(
                                     pool, wt, max_tokens=max_ref_len, max_refs=eff_max_refs, token_len_fn=lambda s: len(s.pen), allow_overflow=True
                                 )
                                 chosen = [pool[i] for i in sel] if sel else pool[:eff_max_refs]
+                                eff_k_prefix_wc.append(len(chosen))
                                 torch.manual_seed(base_seed + 500 + wi)
                                 with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
                                     gs = model.sample_many(chosen, [wt], style_refs=pool, **sampling)[0]
                                 w_geoms.append(gs.geometry)
                             torch.cuda.synchronize()
                             gen_s_wordcomp += time.perf_counter() - tw0
-                            wc_geom = _concat_geometries_horizontal(w_geoms, space_gap=space_gap)
-                            wc_amr, wc_neu, _ = _render_pair(wc_geom, prof, seed=base_seed + 1, pad_amr=4, pad_neu=4)
+                            wc_geom, ne_wc = _concat_geometries_horizontal(w_geoms, space_gap=space_gap)
+                            n_empty_seg_wc += ne_wc
+                            wc_amr, wc_neu, wc_blk = _render_pair(wc_geom, prof, seed=base_seed + 1, pad_amr=4, pad_neu=4)
                             imgs_map[("wordcomp", "amr072")][stem] = wc_amr
                             imgs_map[("wordcomp", "neutral")][stem] = wc_neu
+                            blanks_map[("wordcomp", "amr072")][stem] = wc_blk
+                            blanks_map[("wordcomp", "neutral")][stem] = wc_blk
 
                 # Score all 4 variants on the exact 355 lines
                 for (lmode, rend), tg in tags.items():
@@ -758,6 +936,7 @@ def run_sf_lines(
                     mdir.mkdir(parents=True)
                     ordered_imgs = []
                     ordered_gts = []
+                    ordered_blanks = []
                     for it in selected_lines:
                         im = imgs_map[(lmode, rend)][it["stem"]]
                         p = mdir / it["rel"]
@@ -765,6 +944,7 @@ def run_sf_lines(
                         im.save(p)
                         ordered_imgs.append(im)
                         ordered_gts.append(it["gt_text"].strip())
+                        ordered_blanks.append(bool(blanks_map[(lmode, rend)][it["stem"]]))
                         if save_samples and seed == 42 and it["stem"] in showcase_stems:
                             (sdir / tg).mkdir(parents=True, exist_ok=True)
                             im.save(sdir / tg / f"{it['stem']}.png")
@@ -778,13 +958,17 @@ def run_sf_lines(
                     eds = sum(editdistance.eval(pr.strip(" .,;:'\""), g.strip(" .,;:'\"")) for pr, g in zip(preds, ordered_gts))
                     chs = sum(max(1, len(g.strip(" .,;:'\""))) for g in ordered_gts)
                     lcer_s = eds / max(1, chs)
-                    hwd_f = _hwd_features(ordered_imgs, hwd_m)
-                    writer_hwd = {}
+                    hwd_f, g_psum, g_pcnt = _hwd_patch_stats(ordered_imgs, hwd_m)
+                    writer_hwd_img = {}
+                    writer_hwd_patch = {}
                     for w in writers:
                         gi = [i for i, it in enumerate(selected_lines) if int(it["writer_id"]) == w]
                         ri = [i for i, rw in enumerate(ref_wids) if rw == w]
                         if gi and ri:
-                            writer_hwd[str(w)] = float(torch.linalg.vector_norm(hwd_f[gi].mean(0) - ref_hwd_f[ri].mean(0)).item())
+                            writer_hwd_img[str(w)] = float(torch.linalg.vector_norm(hwd_f[gi].mean(0) - ref_hwd_f[ri].mean(0)).item())
+                            gm = g_psum[gi].sum(0) / g_pcnt[gi].sum().clamp_min(1).float()
+                            rm = ref_psum[ri].sum(0) / ref_pcnt[ri].sum().clamp_min(1).float()
+                            writer_hwd_patch[str(w)] = float(torch.linalg.vector_norm(gm - rm).item())
 
                     rec = {
                         "tag": tg,
@@ -796,12 +980,19 @@ def run_sf_lines(
                         "seed": seed,
                         "cfg": [cfg_text, cfg_style],
                         "n": len(ordered_imgs),
+                        "n_blank": int(sum(ordered_blanks)),
+                        "n_empty_segments": n_empty_seg_direct if lmode == "direct" else n_empty_seg_wc,
+                        "n_budget_empty_pool_writers": n_budget_empty,
+                        "lora_skipped_writers": lora_skipped,
+                        "effective_k_prefix": round(float(np.mean(eff_k_prefix_d if lmode == "direct" else eff_k_prefix_wc)), 2) if (eff_k_prefix_d if lmode == "direct" else eff_k_prefix_wc) else 0.0,
+                        "effective_k_style": round(float(np.mean(eff_k_style)), 2) if eff_k_style else 0.0,
                         "hwd": round(lhwd, 4),
                         "bfid": round(lbfid, 4),
                         "cer": round(lcer, 4),
                         "delta_cer": round(lcer - ref_l_cer, 4),
                         "cer_strip": round(lcer_s, 4),
-                        "writer_hwd_feat_mean": round(float(np.mean(list(writer_hwd.values()))), 4),
+                        "writer_hwd_patch_mean": round(float(np.mean(list(writer_hwd_patch.values()))), 4),
+                        "writer_hwd_img_proxy_mean": round(float(np.mean(list(writer_hwd_img.values()))), 4),
                         "n_lines_split": n_lines_split if lmode == "direct" else 0,
                         "n_chunks_total": n_chunks_total if lmode == "direct" else n_words_total,
                         "max_chunk_chars": max_chunk_chars,
@@ -809,6 +1000,9 @@ def run_sf_lines(
                         "n_oov_chars": n_oov_chars,
                         "adapt_time_s_per_writer": round(float(np.mean(adapt_times)), 2) if adapt_times else 0.0,
                         "chars_per_sec": round(total_chars / max(1e-6, gen_s_direct if lmode == "direct" else gen_s_wordcomp), 1),
+                        "run_fingerprint": fps[(lmode, rend)],
+                        "manifest_full_hash": m_hash,
+                        "ckpt_identity": ckpt_id,
                         "elapsed_s": round(time.perf_counter() - t0, 1),
                     }
                     per_line = [
@@ -819,17 +1013,18 @@ def run_sf_lines(
                             "pred": pr,
                             "ed": editdistance.eval(pr, g),
                             "ch": max(1, len(g)),
+                            "blank": blk,
                         }
-                        for it, g, pr in zip(selected_lines, ordered_gts, preds)
+                        for it, g, pr, blk in zip(selected_lines, ordered_gts, preds, ordered_blanks)
                     ]
                     cp = cdir / f"{tg}.pt"
                     tmp = cp.with_suffix(".pt.tmp")
-                    torch.save({"summary": rec, "per_line": per_line, "writer_hwd": writer_hwd, "hwd_f": hwd_f.half()}, tmp)
+                    torch.save({"summary": rec, "per_line": per_line, "writer_hwd": writer_hwd_img, "writer_hwd_patch": writer_hwd_patch, "hwd_f": hwd_f.half()}, tmp)
                     tmp.replace(cp)
                     results[tg] = rec
                     print(
-                        f"{tg:54s}: HWD={rec['hwd']} BFID={rec['bfid']} CER={rec['cer']} (Δ={rec['delta_cer']:+.4f}) "
-                        f"split={rec['n_lines_split']} cps={rec['chars_per_sec']}",
+                        f"{tg:54s}: HWD={rec['hwd']} (patch={rec['writer_hwd_patch_mean']}) BFID={rec['bfid']} CER={rec['cer']} (Δ={rec['delta_cer']:+.4f}) "
+                        f"blk={rec['n_blank']} split={rec['n_lines_split']} cps={rec['chars_per_sec']}",
                         flush=True,
                     )
                 vol.commit()
@@ -872,16 +1067,22 @@ def analyze_and_plot(
     w_to_pos = {w: i for i, w in enumerate(writers)}
     ceil_meta = json.loads((fdir / "ceilings_and_lines.json").read_text())
 
-    # Load or compute galleries
+    # Load or compute galleries (validate full manifest hash, writer order, and nib_scale)
+    m_hash = _manifest_full_hash(manifest)
+    expected_tgt_order = [(int(t["writer_id"]), int(t["idx"]), str(t["gt_text"]).strip()) for t in manifest["targets"]]
     gpath = cdir / "galleries.pt"
+    galleries = None
+    hwd_m = dp_enc = None
     if gpath.exists():
         gdata = torch.load(gpath, map_location="cpu", weights_only=False)
-        galleries = {k: v for k, v in gdata.items() if k != "writers"}
-        hwd_m = dp_enc = None
-    else:
+        if gdata.get("writers") == writers and gdata.get("manifest_full_hash") == m_hash and gdata.get("nib_scale") == 0.72:
+            galleries = {k: v for k, v in gdata.items() if k not in ("writers", "manifest_full_hash", "nib_scale")}
+    if galleries is None:
         hwd_m, _, _, _, dp_enc = _load_common_scorers()
-        _, galleries = _setup_real_and_galleries(manifest, jpegs, strokes, hwd_m, dp_enc)
-        torch.save({"writers": writers, **galleries}, gpath)
+        _, galleries = _setup_real_and_galleries(manifest, jpegs, strokes, hwd_m, dp_enc, nib_scale=0.72)
+        tmp = cdir / "galleries.analyze.pt.tmp"
+        torch.save({"writers": writers, "manifest_full_hash": m_hash, "nib_scale": 0.72, **galleries}, tmp)
+        tmp.replace(gpath)
 
     # Identify the 473 non-blank target indices from real_ink_amr072 (for matched-subset sensitivity)
     ceil_amr = torch.load(cdir / "real_ink_amr072.pt", map_location="cpu", weights_only=False)
@@ -898,13 +1099,26 @@ def analyze_and_plot(
     # Pre-normalize fixed 49-way gallery centroids
     cents = {k: F.normalize(galleries[k].float(), dim=-1) for k in ("dp_raw", "dp_amr", "hwd_raw", "hwd_amr")}
 
+    def _validate_word_cache(d: dict, name: str):
+        ps = d["per_sample"]
+        obs_order = [(int(r["w"]), int(r["idx"]), str(r["gt"]).strip()) for r in ps]
+        assert obs_order == expected_tgt_order, f"Ordered sample mismatch in {name} (len={len(obs_order)} vs {len(expected_tgt_order)})"
+        assert len(d["dp_f"]) == len(ps) and len(d["hwd_f"]) == len(ps), f"Feature length mismatch in {name}"
+        assert set(d["writer_hwd"].keys()) == {str(w) for w in writers}, f"Writer HWD keys mismatch in {name}"
+
     def extract_writer_arrays(variant: str, k: int, subset_idxs: set[int] | None = None):
-        """Return per-writer arrays across all available seeds for exact paired writer-level bootstrap."""
+        """Return per-writer arrays across all available seeds for exact paired writer-level bootstrap.
+        Note: writer_hwd_img_proxy is the equal-image-weight Euclidean distance between writer-mean VGG-16
+        embeddings (a separate proxy from patch-weighted official HWDScore; see official.hwd_mean)."""
         loaded = []
+        loaded_seeds = []
         for s in seeds:
             p = cdir / f"{variant}__k{k}__s{s}.pt"
             if p.exists():
-                loaded.append(torch.load(p, map_location="cpu", weights_only=False))
+                d = torch.load(p, map_location="cpu", weights_only=False)
+                _validate_word_cache(d, p.name)
+                loaded.append(d)
+                loaded_seeds.append(int(s))
         if not loaded:
             return None
         # Also include official summary stats (mean across seeds)
@@ -946,11 +1160,14 @@ def analyze_and_plot(
             whits[g] /= ns
         return {
             "n_seeds": ns,
+            "loaded_seeds": loaded_seeds,
             "ed": ed, "ch": ch, "eds": eds, "chs": chs, "cnts": cnts,
-            "writer_hwd": whwd,
+            "writer_hwd_img_proxy": whwd,
             "hits": hits,
             "whits": whits,
             "official": {
+                "hwd_official_mean": round(float(np.mean([x["hwd"] for x in sums])), 4),
+                "hwd_official_std": round(float(np.std([x["hwd"] for x in sums])), 4),
                 "hwd_mean": round(float(np.mean([x["hwd"] for x in sums])), 4),
                 "hwd_std": round(float(np.std([x["hwd"] for x in sums])), 4),
                 "bfid_mean": round(float(np.mean([x["bfid"] for x in sums])), 2),
@@ -963,7 +1180,8 @@ def analyze_and_plot(
                 "adapt_time_s_per_writer": round(float(np.mean([x["adapt_time_s_per_writer"] for x in sums])), 2) if "adapt_time_s_per_writer" in sums[0] else 0.0,
                 "chars_per_sec": round(float(np.mean([x["chars_per_sec"] for x in sums])), 1) if "chars_per_sec" in sums[0] else None,
                 "n_ref_skeleton_fb": sums[0].get("n_ref_skeleton_fb", 0),
-                "n_ref_pool_fb": sums[0].get("n_ref_pool_fb", 0),
+                "n_budget_empty_pool_writers": sums[0].get("n_budget_empty_pool_writers", 0),
+                "n_failed_prompts": sums[0].get("n_failed_prompts", 0),
             },
         }
 
@@ -971,30 +1189,41 @@ def analyze_and_plot(
     rng = np.random.default_rng(2026)
     boot_idx = rng.integers(0, n_w, size=(n_boot, n_w))
 
-    def eval_boot_metrics(arr):
+    def eval_obs_and_boot(arr, include_hwd_proxy: bool = True):
+        obs = {
+            "cer": float(arr["ed"].sum() / max(1.0, arr["ch"].sum())),
+            "cer_strip": float(arr["eds"].sum() / max(1.0, arr["chs"].sum())),
+        }
         ed_b = arr["ed"][boot_idx].sum(1)
         ch_b = np.maximum(1.0, arr["ch"][boot_idx].sum(1))
         eds_b = arr["eds"][boot_idx].sum(1)
         chs_b = np.maximum(1.0, arr["chs"][boot_idx].sum(1))
         cnt_b = np.maximum(1.0, arr["cnts"][boot_idx].sum(1))
-        m = {
-            "writer_hwd": arr["writer_hwd"][boot_idx].mean(1),
+        bm = {
             "cer": ed_b / ch_b,
             "cer_strip": eds_b / chs_b,
         }
+        if include_hwd_proxy:
+            obs["writer_hwd_img_proxy"] = float(arr["writer_hwd_img_proxy"].mean())
+            bm["writer_hwd_img_proxy"] = arr["writer_hwd_img_proxy"][boot_idx].mean(1)
+        tot_cnt = max(1.0, arr["cnts"].sum())
         for g in cents:
-            m[f"{g}_t1"] = arr["hits"][g][boot_idx].sum(1) / cnt_b
-            m[f"{g}_wt1"] = arr["whits"][g][boot_idx].mean(1)
-        return m
+            obs[f"{g}_t1"] = float(arr["hits"][g].sum() / tot_cnt)
+            obs[f"{g}_wt1"] = float(arr["whits"][g].mean())
+            bm[f"{g}_t1"] = arr["hits"][g][boot_idx].sum(1) / cnt_b
+            bm[f"{g}_wt1"] = arr["whits"][g][boot_idx].mean(1)
+        return obs, bm
 
-    def ci_dict(vec):
+    def ci_dict(obs_val, vec):
         return {
-            "mean": round(float(vec.mean()), 4),
+            "point": round(float(obs_val), 4),
+            "mean": round(float(obs_val), 4),
             "lo": round(float(np.percentile(vec, 2.5)), 4),
             "hi": round(float(np.percentile(vec, 97.5)), 4),
         }
 
     cache_arr = {}
+    cache_obs = {}
     cache_boot = {}
     word_table = {}
     for v in variants:
@@ -1003,12 +1232,14 @@ def analyze_and_plot(
             if arr is None:
                 continue
             cache_arr[(v, k)] = arr
-            bm = eval_boot_metrics(arr)
+            obs, bm = eval_obs_and_boot(arr, include_hwd_proxy=True)
+            cache_obs[(v, k)] = obs
             cache_boot[(v, k)] = bm
             word_table.setdefault(v, {})[str(k)] = {
                 "n_seeds": arr["n_seeds"],
+                "loaded_seeds": arr["loaded_seeds"],
                 **arr["official"],
-                "ci": {mk: ci_dict(mv) for mk, mv in bm.items()},
+                "ci": {mk: ci_dict(obs[mk], bm[mk]) for mk in bm},
             }
 
     # Matched-subset sensitivity (473 non-blank real_ink_amr072 targets) at K=5 and K=50 (+ ceilings)
@@ -1037,16 +1268,18 @@ def analyze_and_plot(
             if (v, k) not in cache_arr:
                 continue
             arr = extract_writer_arrays(v, k, subset_idxs=valid_tgt_idxs)
-            bm = eval_boot_metrics(arr)
+            obs, bm = eval_obs_and_boot(arr, include_hwd_proxy=False)
             matched_subset.setdefault(v, {})[str(k)] = {
                 "n_targets": int(arr["cnts"].sum() / arr["n_seeds"]),
-                "cer": round(float(arr["ed"].sum() / arr["ch"].sum()), 4),
-                "cer_strip": round(float(arr["eds"].sum() / arr["chs"].sum()), 4),
-                "hwd_raw_t1": round(float(arr["hits"]["hwd_raw"].sum() / arr["cnts"].sum()), 4),
-                "dp_raw_t1": round(float(arr["hits"]["dp_raw"].sum() / arr["cnts"].sum()), 4),
+                "loaded_seeds": arr["loaded_seeds"],
+                "cer": round(obs["cer"], 4),
+                "cer_strip": round(obs["cer_strip"], 4),
+                "hwd_raw_t1": round(obs["hwd_raw_t1"], 4),
+                "dp_raw_t1": round(obs["dp_raw_t1"], 4),
+                "ci": {mk: ci_dict(obs[mk], bm[mk]) for mk in ("cer", "cer_strip", "hwd_raw_t1", "dp_raw_t1")},
             }
 
-    # Paired bootstrap deltas: champion variants vs key baselines at every K
+    # Paired bootstrap deltas: champion variants vs key baselines at every K (require identical seed sets!)
     paired_deltas = {}
     champ_vars = [v for v in (f"{champ_label}_icl_amr072", f"{champ_label}_lora_amr072", f"{champ_label}_icl_neutral") if any((v, k) in cache_boot for k in ks)]
     base_vars = ["dp_native5", "dp_fixed5", "dp_raw_mean", "dp_norm_rescaled", "emuru"]
@@ -1055,76 +1288,126 @@ def analyze_and_plot(
             for k in ks:
                 if (cv, k) not in cache_boot or (bv, k) not in cache_boot:
                     continue
-                d_entry = {}
-                for mk in ("writer_hwd", "cer", "cer_strip", "hwd_raw_t1", "hwd_raw_wt1", "dp_raw_t1", "dp_amr_t1"):
+                assert cache_arr[(cv, k)]["loaded_seeds"] == cache_arr[(bv, k)]["loaded_seeds"], (
+                    f"Seed-set mismatch pairing {cv} vs {bv} at K={k}: "
+                    f"{cache_arr[(cv, k)]['loaded_seeds']} vs {cache_arr[(bv, k)]['loaded_seeds']}"
+                )
+                d_entry = {"paired_seeds": cache_arr[(cv, k)]["loaded_seeds"]}
+                for mk in ("writer_hwd_img_proxy", "cer", "cer_strip", "hwd_raw_t1", "hwd_raw_wt1", "dp_raw_t1", "dp_amr_t1"):
+                    obs_d = cache_obs[(cv, k)][mk] - cache_obs[(bv, k)][mk]
                     diff = cache_boot[(cv, k)][mk] - cache_boot[(bv, k)][mk]
                     d_entry[mk] = {
-                        "delta": round(float(diff.mean()), 4),
+                        "delta": round(float(obs_d), 4),
                         "lo": round(float(np.percentile(diff, 2.5)), 4),
                         "hi": round(float(np.percentile(diff, 97.5)), 4),
-                        "p_lt_0": round(float((diff < 0).mean()), 4),
+                        "boot_frac_lt_0": round(float((diff < 0).mean()), 4),
                     }
                 paired_deltas[f"{cv}__vs__{bv}__k{k}"] = d_entry
 
-    # Also score official aimagelab/HWD iam_lines paired bootstrap (extracting hwd_f for 4 published SOTA zips if missing)
+    # Official aimagelab/HWD iam_lines paired bootstrap (exact patch-weighted writer HWD matching official HWDScore!)
     selected_lines = json.loads((fdir / "fresh49_iam_lines_manifest.json").read_text())
+    expected_line_order = [(int(it["writer_id"]), str(it["stem"]), str(it["gt_text"]).strip()) for it in selected_lines]
+    ml_hash = _manifest_full_hash(manifest, selected_lines)
     ref_l_wids = [int(it["writer_id"]) for it in selected_lines]
     if hwd_m is None:
         from hwd.scores import HWDScore
         hwd_m = HWDScore(height=32)
         hwd_m.backbone.model.to("cuda").eval()
 
-    def ensure_sota_line_hwd(m: str):
-        hp = cdir / f"lines_hwd_f__{m}.pt"
+    def ensure_sota_line_patch_stats(m: str):
+        hp = cdir / f"lines_hwd_patch__{m}.pt"
         if hp.exists():
-            return torch.load(hp, map_location="cpu", weights_only=False)["hwd_f"].float()
+            d = torch.load(hp, map_location="cpu", weights_only=False)
+            if d.get("manifest_full_hash") == ml_hash and "psum" in d and "pcnt" in d:
+                return d["hwd_f"].float(), d["psum"].float(), d["pcnt"].long()
         imgs = []
         with zipfile.ZipFile(ldir / f"iam_lines__{m}.zip") as zf:
             nset = set(zf.namelist())
             for it in selected_lines:
                 zkey = f"{m}/{it['rel']}"
                 if zkey not in nset:
-                    cand = [n for n in nset if Path(n).stem == it["stem"] and n.endswith(".png")]
+                    cand = sorted(n for n in nset if Path(n).stem == it["stem"] and n.endswith(".png"))
+                    assert len(cand) == 1, f"Expected 1 PNG for {m}/{it['stem']}, found {cand}"
                     zkey = cand[0]
                 imgs.append(Image.open(BytesIO(zf.read(zkey))).convert("RGB"))
-        hf = _hwd_features(imgs, hwd_m)
-        torch.save({"hwd_f": hf.half(), "wids": ref_l_wids}, hp)
-        return hf
+        hf, psum, pcnt = _hwd_patch_stats(imgs, hwd_m)
+        tmp = hp.with_suffix(".pt.tmp")
+        torch.save({"hwd_f": hf.half(), "psum": psum.half(), "pcnt": pcnt, "wids": ref_l_wids, "manifest_full_hash": ml_hash}, tmp)
+        tmp.replace(hp)
+        return hf, psum, pcnt
 
-    ref_l_hf = ensure_sota_line_hwd("reference")
+    ref_l_hf, ref_l_psum, ref_l_pcnt = ensure_sota_line_patch_stats("reference")
     lines_table = {}
+    lines_obs = {}
     lines_boot = {}
-    # Published SOTA lines
+    # Published SOTA lines (uncontrolled published-protocol reference budgets)
     for m in ("reference", "emuru", "diffusionpen", "vatrpp", "onedm"):
         d = torch.load(cdir / f"lines__{m}.pt", map_location="cpu", weights_only=False)
-        hf = ensure_sota_line_hwd(m)
-        ed = np.zeros(n_w); ch = np.zeros(n_w); whwd = np.zeros(n_w)
+        obs_lo = [(int(pl["w"]), str(pl["stem"]), str(pl["gt"]).strip()) for pl in d["per_line"]]
+        assert obs_lo == expected_line_order, f"Line order mismatch in lines__{m}.pt"
+        hf, psum, pcnt = ensure_sota_line_patch_stats(m)
+        ed = np.zeros(n_w); ch = np.zeros(n_w); whwd_p = np.zeros(n_w)
         for pl in d["per_line"]:
             wi = w_to_pos[int(pl["w"])]
             ed[wi] += pl["ed"]; ch[wi] += pl["ch"]
         for wi, w in enumerate(writers):
             gi = [i for i, rw in enumerate(ref_l_wids) if rw == w]
             if gi:
-                whwd[wi] = float(torch.linalg.vector_norm(hf[gi].mean(0) - ref_l_hf[gi].mean(0)).item())
-        bm = {"cer": ed[boot_idx].sum(1) / np.maximum(1.0, ch[boot_idx].sum(1)), "writer_hwd": whwd[boot_idx].mean(1)}
+                gm = psum[gi].sum(0) / pcnt[gi].sum().clamp_min(1).float()
+                rm = ref_l_psum[gi].sum(0) / ref_l_pcnt[gi].sum().clamp_min(1).float()
+                whwd_p[wi] = float(torch.linalg.vector_norm(gm - rm).item())
+        obs_m = {"cer": float(ed.sum() / max(1.0, ch.sum())), "writer_hwd_patch": float(whwd_p.mean())}
+        bm = {"cer": ed[boot_idx].sum(1) / np.maximum(1.0, ch[boot_idx].sum(1)), "writer_hwd_patch": whwd_p[boot_idx].mean(1)}
+        lines_obs[m] = obs_m
         lines_boot[m] = bm
-        lines_table[m] = {**d["summary"], "writer_hwd_feat_mean": round(float(whwd.mean()), 4), "ci": {k: ci_dict(v) for k, v in bm.items()}}
+        lines_table[m] = {**d["summary"], "protocol": "published_zip_uncontrolled_ref_budget", "writer_hwd_patch_mean": round(obs_m["writer_hwd_patch"], 4), "ci": {k: ci_dict(obs_m[k], bm[k]) for k in bm}}
 
-    # All StrokeFlow-IC line caches
+    # All StrokeFlow-IC line caches (per-seed + aggregated within writers across matching seeds!)
+    sf_line_groups = defaultdict(list)
     for lp in sorted(cdir.glob("lines__*.pt")):
         name = lp.stem[len("lines__") :]
         if name in ("reference", "emuru", "diffusionpen", "vatrpp", "onedm"):
             continue
         d = torch.load(lp, map_location="cpu", weights_only=False)
-        ed = np.zeros(n_w); ch = np.zeros(n_w); whwd = np.zeros(n_w)
+        if "writer_hwd_patch" not in d:
+            continue  # Skip any stale pre-v2 cache lacking patch-weighted HWD
+        obs_lo = [(int(pl["w"]), str(pl["stem"]), str(pl["gt"]).strip()) for pl in d["per_line"]]
+        assert obs_lo == expected_line_order, f"Line order mismatch in {lp.name}"
+        ed = np.zeros(n_w); ch = np.zeros(n_w); whwd_p = np.zeros(n_w)
         for pl in d["per_line"]:
             wi = w_to_pos[int(pl["w"])]
             ed[wi] += pl["ed"]; ch[wi] += pl["ch"]
         for wi, w in enumerate(writers):
-            whwd[wi] = float(d["writer_hwd"].get(str(w), 0.0))
-        bm = {"cer": ed[boot_idx].sum(1) / np.maximum(1.0, ch[boot_idx].sum(1)), "writer_hwd": whwd[boot_idx].mean(1)}
+            whwd_p[wi] = float(d["writer_hwd_patch"][str(w)])
+        obs_m = {"cer": float(ed.sum() / max(1.0, ch.sum())), "writer_hwd_patch": float(whwd_p.mean())}
+        bm = {"cer": ed[boot_idx].sum(1) / np.maximum(1.0, ch[boot_idx].sum(1)), "writer_hwd_patch": whwd_p[boot_idx].mean(1)}
+        lines_obs[name] = obs_m
         lines_boot[name] = bm
-        lines_table[name] = {**d["summary"], "ci": {k: ci_dict(v) for k, v in bm.items()}}
+        lines_table[name] = {**d["summary"], "ci": {k: ci_dict(obs_m[k], bm[k]) for k in bm}}
+        gkey = re.sub(r"__s\d+$", "", name)
+        sf_line_groups[gkey].append((int(d["summary"]["seed"]), d["summary"], ed, ch, whwd_p))
+
+    lines_table_agg = {}
+    for gkey, items in sorted(sf_line_groups.items()):
+        items.sort(key=lambda x: x[0])
+        ed_a = sum(x[2] for x in items); ch_a = sum(x[3] for x in items)
+        wh_a = sum(x[4] for x in items) / len(items)
+        sums_a = [x[1] for x in items]
+        obs_m = {"cer": float(ed_a.sum() / max(1.0, ch_a.sum())), "writer_hwd_patch": float(wh_a.mean())}
+        bm = {"cer": ed_a[boot_idx].sum(1) / np.maximum(1.0, ch_a[boot_idx].sum(1)), "writer_hwd_patch": wh_a[boot_idx].mean(1)}
+        agg_name = f"{gkey}__agg"
+        lines_obs[agg_name] = obs_m
+        lines_boot[agg_name] = bm
+        lines_table_agg[gkey] = {
+            "n_seeds": len(items),
+            "seeds": [x[0] for x in items],
+            "hwd_official_mean": round(float(np.mean([s["hwd"] for s in sums_a])), 4),
+            "hwd_official_std": round(float(np.std([s["hwd"] for s in sums_a])), 4),
+            "bfid_mean": round(float(np.mean([s["bfid"] for s in sums_a])), 2),
+            "cer_mean": round(obs_m["cer"], 4),
+            "writer_hwd_patch_mean": round(obs_m["writer_hwd_patch"], 4),
+            "ci": {k: ci_dict(obs_m[k], bm[k]) for k in bm},
+        }
 
     lines_deltas = {}
     for sfn in sorted(lines_boot):
@@ -1135,12 +1418,12 @@ def analyze_and_plot(
         for bm_name in ("emuru", "diffusionpen", "vatrpp", "onedm"):
             lines_deltas[f"{sfn}__vs__{bm_name}"] = {
                 mk: {
-                    "delta": round(float((lines_boot[sfn][mk] - lines_boot[bm_name][mk]).mean()), 4),
+                    "delta": round(float(lines_obs[sfn][mk] - lines_obs[bm_name][mk]), 4),
                     "lo": round(float(np.percentile(lines_boot[sfn][mk] - lines_boot[bm_name][mk], 2.5)), 4),
                     "hi": round(float(np.percentile(lines_boot[sfn][mk] - lines_boot[bm_name][mk], 97.5)), 4),
-                    "p_lt_0": round(float(((lines_boot[sfn][mk] - lines_boot[bm_name][mk]) < 0).mean()), 4),
+                    "boot_frac_lt_0": round(float(((lines_boot[sfn][mk] - lines_boot[bm_name][mk]) < 0).mean()), 4),
                 }
-                for mk in ("writer_hwd", "cer")
+                for mk in ("writer_hwd_patch", "cer")
             }
 
     vol.commit()
@@ -1152,10 +1435,10 @@ def analyze_and_plot(
     # Figure 1: K-scaling curves (2x2)
     fig, axes = plt.subplots(2, 2, figsize=(11.5, 8.2))
     curve_specs = [
-        ("dp_native5", "DiffusionPen (native 5)", "#d62728", "--", "o"),
+        ("dp_native5", "DiffusionPen (native, eff. K≤5)", "#d62728", "--", "o"),
         ("dp_raw_mean", "DiffusionPen (raw mean)", "#ff9896", ":", "s"),
         ("dp_norm_rescaled", "DiffusionPen (norm-rescaled)", "#ff7f0e", "-.", "^"),
-        ("emuru", "Emuru (CVPR '25)", "#9467bd", "--", "d"),
+        ("emuru", "Emuru (1024px strip, eff. K≤6.0)", "#9467bd", "--", "d"),
         (f"{champ_label}_icl_neutral", "StrokeFlow-IC v3 ICL (neutral)", "#7f7f7f", ":", "v"),
         (f"{champ_label}_icl_amr072", "StrokeFlow-IC v3 ICL (AMR)", "#1f77b4", "-", "o"),
         (f"{champ_label}_lora_amr072", "StrokeFlow-IC v3 + Anchored LoRA (AMR)", "#2ca02c", "-", "s"),
@@ -1319,52 +1602,65 @@ def analyze_and_plot(
         except Exception as exc:
             print(f"Warning: could not regenerate showcase DP/Emuru words: {exc}", flush=True)
 
-        has_lora_samp = (samp_dir / f"{champ_label}_lora_amr072__k50__s42").exists()
-        cols = ["Real (GT)", "DiffusionPen (native 5)", "Emuru (CVPR '25)", "SF-IC v3 ICL (neutral)", "SF-IC v3 ICL (AMR)"]
-        if has_lora_samp:
-            cols.append("SF-IC v3 LoRA (AMR)")
-        fig, axes = plt.subplots(len(picks), len(cols), figsize=(2.6 * len(cols), 1.15 * len(picks)))
-        for ri, (w, ti, gt) in enumerate(picks):
-            row_ims = [
-                Image.open(BytesIO(jpegs[ti])).convert("RGB"),
-                dp_imgs.get(ti, Image.new("RGB", (32, 64), "white")),
-                em_imgs.get(ti, Image.new("RGB", (32, 64), "white")),
-                Image.open(samp_dir / f"{champ_label}_icl_neutral__k50__s42" / f"w{w:04d}_t{ti}.png").convert("RGB"),
-                Image.open(samp_dir / f"{champ_label}_icl_amr072__k50__s42" / f"w{w:04d}_t{ti}.png").convert("RGB"),
-            ]
-            if has_lora_samp:
-                row_ims.append(Image.open(samp_dir / f"{champ_label}_lora_amr072__k50__s42" / f"w{w:04d}_t{ti}.png").convert("RGB"))
-            for ci, im in enumerate(row_ims):
-                ax = axes[ri, ci]
-                ax.imshow(im); ax.axis("off")
-                if ri == 0:
-                    ax.set_title(cols[ci], fontsize=9, fontweight="bold")
-                if ci == 0:
-                    ax.text(-0.04, 0.5, f"w{w}\n{gt!r}", transform=ax.transAxes, ha="right", va="center", fontsize=8)
-        plt.suptitle("fresh49 Unseen IAM-Test Word Comparison (K = 50 reference budget, seed 42)", fontsize=11, fontweight="bold")
-        plt.tight_layout(rect=[0.06, 0, 1, 0.96])
-        buf = BytesIO(); fig.savefig(buf, format="png", dpi=240, bbox_inches="tight"); plt.close(fig)
-        figs["fig_p3_fresh49_words.png"] = buf.getvalue()
+        def _err_tile(msg: str):
+            from PIL import ImageDraw
+            im = Image.new("RGB", (140, 64), (255, 224, 224))
+            ImageDraw.Draw(im).text((8, 24), msg, fill=(180, 0, 0))
+            return im
 
-        # Figure 3: K progression strip (4 writers across K=1, 5, 15, 25, 50 + Real)
+        k_show = max(ks) if ks else 50
+        icl_a_dir = samp_dir / f"{champ_label}_icl_amr072__k{k_show}__s42"
+        icl_n_dir = samp_dir / f"{champ_label}_icl_neutral__k{k_show}__s42"
+        lora_a_dir = samp_dir / f"{champ_label}_lora_amr072__k{k_show}__s42"
+        if picks and icl_a_dir.exists() and icl_n_dir.exists():
+            has_lora_samp = lora_a_dir.exists()
+            cols = ["Real (GT)", "DP native5 (eff. 5/50)*", "Emuru (eff. ≤6.0)*", f"SF-IC v3 ICL (neutral)", f"SF-IC v3 ICL (AMR)"]
+            if has_lora_samp:
+                cols.append("SF-IC v3 LoRA (AMR)")
+            fig, axes = plt.subplots(len(picks), len(cols), figsize=(2.6 * len(cols), 1.15 * len(picks)), squeeze=False)
+            for ri, (w, ti, gt) in enumerate(picks):
+                row_ims = [
+                    Image.open(BytesIO(jpegs[ti])).convert("RGB"),
+                    dp_imgs.get(ti, _err_tile("DP REGEN ERR")),
+                    em_imgs.get(ti, _err_tile("EM REGEN ERR")),
+                    Image.open(icl_n_dir / f"w{w:04d}_t{ti}.png").convert("RGB"),
+                    Image.open(icl_a_dir / f"w{w:04d}_t{ti}.png").convert("RGB"),
+                ]
+                if has_lora_samp:
+                    row_ims.append(Image.open(lora_a_dir / f"w{w:04d}_t{ti}.png").convert("RGB"))
+                for ci, im in enumerate(row_ims):
+                    ax = axes[ri, ci]
+                    ax.imshow(im); ax.axis("off")
+                    if ri == 0:
+                        ax.set_title(cols[ci], fontsize=9, fontweight="bold")
+                    if ci == 0:
+                        ax.text(-0.04, 0.5, f"w{w}\n{gt!r}", transform=ax.transAxes, ha="right", va="center", fontsize=8)
+            plt.suptitle(f"fresh49 Unseen IAM-Test Words (K={k_show} budget, seed 42; *baseline tiles regenerated with same K=50 protocol)", fontsize=10.5, fontweight="bold")
+            plt.tight_layout(rect=[0.06, 0, 1, 0.96])
+            buf = BytesIO(); fig.savefig(buf, format="png", dpi=240, bbox_inches="tight"); plt.close(fig)
+            figs["fig_p3_fresh49_words.png"] = buf.getvalue()
+
+        # Figure 3: K progression strip (dynamic headers, squeeze=False, only existing seed-42 K dirs)
+        avail_ks = [k for k in sorted(ks) if (samp_dir / f"{champ_label}_icl_amr072__k{k}__s42").exists()]
         k_picks = picks[:5]
-        fig, axes = plt.subplots(len(k_picks), 6, figsize=(13.5, 1.15 * len(k_picks)))
-        headers = ["Real (GT)", "K = 1", "K = 5", "K = 15", "K = 25", "K = 50"]
-        for ri, (w, ti, gt) in enumerate(k_picks):
-            ims = [Image.open(BytesIO(jpegs[ti])).convert("RGB")] + [
-                Image.open(samp_dir / f"{champ_label}_icl_amr072__k{k}__s42" / f"w{w:04d}_t{ti}.png").convert("RGB")
-                for k in ks
-            ]
-            for ci, im in enumerate(ims):
-                ax = axes[ri, ci]; ax.imshow(im); ax.axis("off")
-                if ri == 0:
-                    ax.set_title(headers[ci], fontsize=9, fontweight="bold")
-                if ci == 0:
-                    ax.text(-0.04, 0.5, f"w{w}\n{gt!r}", transform=ax.transAxes, ha="right", va="center", fontsize=8)
-        plt.suptitle("StrokeFlow-IC v3 (0-shot ICL + AMR) Scaling Across K = 1 → 50 Words", fontsize=11, fontweight="bold")
-        plt.tight_layout(rect=[0.06, 0, 1, 0.96])
-        buf = BytesIO(); fig.savefig(buf, format="png", dpi=240, bbox_inches="tight"); plt.close(fig)
-        figs["fig_p3_k_progression.png"] = buf.getvalue()
+        if k_picks and avail_ks:
+            headers = ["Real (GT)"] + [f"K = {k}" for k in avail_ks]
+            fig, axes = plt.subplots(len(k_picks), len(headers), figsize=(2.25 * len(headers), 1.15 * len(k_picks)), squeeze=False)
+            for ri, (w, ti, gt) in enumerate(k_picks):
+                ims = [Image.open(BytesIO(jpegs[ti])).convert("RGB")] + [
+                    Image.open(samp_dir / f"{champ_label}_icl_amr072__k{k}__s42" / f"w{w:04d}_t{ti}.png").convert("RGB")
+                    for k in avail_ks
+                ]
+                for ci, im in enumerate(ims):
+                    ax = axes[ri, ci]; ax.imshow(im); ax.axis("off")
+                    if ri == 0:
+                        ax.set_title(headers[ci], fontsize=9, fontweight="bold")
+                    if ci == 0:
+                        ax.text(-0.04, 0.5, f"w{w}\n{gt!r}", transform=ax.transAxes, ha="right", va="center", fontsize=8)
+            plt.suptitle(f"StrokeFlow-IC v3 (0-shot ICL + AMR) Scaling Across K = {avail_ks[0]} → {avail_ks[-1]} Words", fontsize=11, fontweight="bold")
+            plt.tight_layout(rect=[0.06, 0, 1, 0.96])
+            buf = BytesIO(); fig.savefig(buf, format="png", dpi=240, bbox_inches="tight"); plt.close(fig)
+            figs["fig_p3_k_progression.png"] = buf.getvalue()
 
         # Figure 4: Official aimagelab/HWD iam_lines visual grid (4 distinct writers)
         lsamp_dir = fdir / "samples" / f"{champ_label}_lines"
@@ -1382,31 +1678,33 @@ def analyze_and_plot(
                     zk = next(n for n in zsets[m] if Path(n).stem == it["stem"] and n.endswith(".png"))
                 return Image.open(BytesIO(zips[m].read(zk))).convert("RGB")
 
-            row_labels = ["Real (IAM)", "Emuru", "DiffusionPen", "VATr++", "SF-IC v3 (direct)", "SF-IC v3 (word-comp)"]
+            row_labels = ["Real (IAM)", "Emuru (pub. ZIP)*", "DiffusionPen (pub.)*", "VATr++ (pub.)*", "SF-IC v3 (direct)", "SF-IC v3 (word-comp)"]
             n_r = len(row_labels)
-            fig, axes = plt.subplots(len(stems) * n_r, 1, figsize=(13.5, 0.58 * len(stems) * n_r))
-            for si, st in enumerate(stems):
-                it = it_map[st]
-                l_ims = [
-                    get_z_img("reference", it),
-                    get_z_img("emuru", it),
-                    get_z_img("diffusionpen", it),
-                    get_z_img("vatrpp", it),
-                    Image.open(lsamp_dir / d_tag / f"{st}.png").convert("RGB"),
-                    Image.open(lsamp_dir / wc_tag / f"{st}.png").convert("RGB"),
-                ]
-                for ri, (rl, im) in enumerate(zip(row_labels, l_ims)):
-                    ax = axes[si * n_r + ri]
-                    ax.imshow(im); ax.axis("off")
-                    ax.text(-0.01, 0.5, rl, transform=ax.transAxes, ha="right", va="center", fontsize=8, fontweight="bold" if ri == 0 else "normal")
-                    if ri == 0:
-                        ax.set_title(f"w{it['writer_id']} ({st}): {it['gt_text']!r}", fontsize=8.5, loc="left", pad=2)
-            for zf in zips.values():
-                zf.close()
-            plt.suptitle("Official aimagelab/HWD iam_lines Comparison (Unseen fresh49 Writers, K = 50)", fontsize=11.5, fontweight="bold")
-            plt.tight_layout(rect=[0.11, 0, 1, 0.98])
-            buf = BytesIO(); fig.savefig(buf, format="png", dpi=220, bbox_inches="tight"); plt.close(fig)
-            figs["fig_p3_iam_lines.png"] = buf.getvalue()
+            if stems:
+                fig, axes = plt.subplots(len(stems) * n_r, 1, figsize=(13.5, 0.58 * len(stems) * n_r), squeeze=False)
+                axes_flat = axes[:, 0]
+                for si, st in enumerate(stems):
+                    it = it_map[st]
+                    l_ims = [
+                        get_z_img("reference", it),
+                        get_z_img("emuru", it),
+                        get_z_img("diffusionpen", it),
+                        get_z_img("vatrpp", it),
+                        Image.open(lsamp_dir / d_tag / f"{st}.png").convert("RGB"),
+                        Image.open(lsamp_dir / wc_tag / f"{st}.png").convert("RGB"),
+                    ]
+                    for ri, (rl, im) in enumerate(zip(row_labels, l_ims)):
+                        ax = axes_flat[si * n_r + ri]
+                        ax.imshow(im); ax.axis("off")
+                        ax.text(-0.01, 0.5, rl, transform=ax.transAxes, ha="right", va="center", fontsize=8, fontweight="bold" if ri == 0 else "normal")
+                        if ri == 0:
+                            ax.set_title(f"w{it['writer_id']} ({st}): {it['gt_text']!r}", fontsize=8.5, loc="left", pad=2)
+                for zf in zips.values():
+                    zf.close()
+                plt.suptitle("Official aimagelab/HWD iam_lines (Unseen fresh49 Writers; SF-IC K=50, *published ZIPs have uncontrolled ref budgets)", fontsize=10.5, fontweight="bold")
+                plt.tight_layout(rect=[0.12, 0, 1, 0.98])
+                buf = BytesIO(); fig.savefig(buf, format="png", dpi=220, bbox_inches="tight"); plt.close(fig)
+                figs["fig_p3_iam_lines.png"] = buf.getvalue()
 
     report = {
         "n_writers": n_w,
@@ -1421,7 +1719,14 @@ def analyze_and_plot(
         "matched_subset": matched_subset,
         "paired_deltas": paired_deltas,
         "lines_table": lines_table,
+        "lines_table_agg": lines_table_agg,
         "lines_deltas": lines_deltas,
+        "notes": {
+            "word_hwd_bootstrap": "writer_hwd_img_proxy is equal-image-weight mean VGG-16 writer Euclidean distance, distinct from patch-weighted official HWDScore (reported as hwd_official_mean ± std; e.g., 0.9617 proxy vs 1.1010 official on real_ink_amr072).",
+            "line_hwd_bootstrap": "writer_hwd_patch uses exact patch-sum/patch-count pooling per writer matching official HWDScore.",
+            "boot_frac_lt_0": "Fraction of 1,000 paired writer-level bootstrap draws with delta < 0 (bootstrap sign fraction, not a calibrated p-value).",
+            "amr_gallery": "AMR-rendered gallery uses oracle GT transcripts on the disjoint 10-word gallery; diagnostic only — independent raw-gallery HWD VGG-16 is primary.",
+        },
     }
     (fdir / "stage3_3_analysis.json").write_text(json.dumps(report, indent=2))
     vol.commit()
@@ -1490,9 +1795,10 @@ def main(
                     lora_lr=lora_lr,
                     lora_anchor=lora_anchor,
                     lora_prior=lora_prior,
+                    write_gallery=(si == 0),
                 ),
             )
-            for s in s_list
+            for si, s in enumerate(s_list)
         ]
         merged = {}
         meta = {}

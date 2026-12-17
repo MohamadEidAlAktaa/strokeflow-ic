@@ -468,11 +468,10 @@ def run_oracle_and_ceilings() -> dict:
             for it in selected_lines:
                 zkey = f"{m}/{it['rel']}"
                 if zkey not in names_set:
-                    # Try matching by stem
-                    cand = [n for n in names_set if Path(n).stem == it["stem"] and n.endswith(".png")]
-                    zkey = cand[0] if cand else None
-                if zkey is None:
-                    continue
+                    # Try matching unambiguously by stem
+                    cand = sorted(n for n in names_set if Path(n).stem == it["stem"] and n.endswith(".png"))
+                    assert len(cand) == 1, f"Expected 1 PNG for {m}/{it['stem']}, found {cand}"
+                    zkey = cand[0]
                 raw = zf.read(zkey)
                 p = mdir / it["rel"]
                 p.parent.mkdir(parents=True, exist_ok=True)
