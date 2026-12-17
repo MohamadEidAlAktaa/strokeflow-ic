@@ -43,26 +43,108 @@ def _span(batch):
     )
 
 
+_ANCHOR_TEXTS = (
+    "the quick",
+    "brown fox",
+    "hello world",
+    "jumps over",
+    "handwriting",
+    "sample text",
+)
+
+
+def _adapter_sites(model, targets):
+    names = ("qkv", "proj") if targets is None else tuple(targets)
+    if (
+        not names
+        or len(set(names)) != len(names)
+        or set(names) - {"qkv", "proj", "ref_kv", "style_proj"}
+    ):
+        raise ValueError("invalid LoRA target_modules")
+    if "ref_kv" in names and not model.static_reference:
+        raise ValueError("ref_kv requires static_reference")
+    for block in model.blocks:
+        for name in names:
+            if name in ("qkv", "proj"):
+                yield block.attn, name
+    if "ref_kv" in names:
+        yield model.ref_kv, "1"
+    if "style_proj" in names:
+        yield model, "style_proj"
+
+
+@torch.no_grad()
+def _velocity_anchors(model, refs, texts):
+    """Freeze prompt features and interpolate fixed noise toward a zero flow target."""
+    texts = _ANCHOR_TEXTS if texts is None else texts
+    if not texts or not all(texts):
+        raise ValueError("expected nonempty anchor texts")
+    # Keep adapter initialization and training noise paired with the unanchored run.
+    rng = torch.Generator(device=model.device).manual_seed(torch.initial_seed())
+    prompt = model.prompt([refs], [texts[0]])
+    reference = model.encode_prompt(prompt)
+    anchors = []
+    for text in texts:
+        n = min(model.max_target_len, max(16, 8 * len(text)))
+        ids = torch.tensor([model.vocab.encode(text)], device=model.device)
+        batch = replace(
+            prompt,
+            text=ids,
+            target=prompt.ref.new_zeros(1, n, model.in_dim),
+            durations=torch.ones_like(ids, dtype=torch.float32),
+            full_lengths=ids.new_full((1, 1), n),
+        )
+        ctx, _, _ = model.condition(batch, reference=reference)
+        x0 = torch.randn((1, n, model.flow_dim), device=model.device, generator=rng)
+        t = torch.empty(1, 1, 1, device=model.device).uniform_(0.1, 0.9, generator=rng)
+        mask = torch.ones(1, n, dtype=torch.bool, device=model.device)
+        inputs = ((1 - t) * x0, t, ctx, mask)
+        anchors.append((inputs, model(*inputs)[0].detach()))
+    return anchors
+
+
 @contextmanager
 def adapt_writer_lora(
-    model, ref_samples, steps=100, lr=1e-3, prior_weight=1e-2, *, rank=4, amp_bf16=True
+    model,
+    ref_samples,
+    steps=100,
+    lr=1e-3,
+    prior_weight=1e-2,
+    *,
+    rank=4,
+    amp_bf16=True,
+    target_modules=None,
+    anchor_weight=0.0,
+    anchor_texts=None,
 ):
-    """Fit temporary attention updates with a zero-centered prior per writer."""
-    if not ref_samples or steps < 0 or rank < 1 or lr <= 0 or prior_weight < 0:
+    """Fit temporary writer updates with an optional frozen velocity prior."""
+    if (
+        not ref_samples
+        or steps < 0
+        or rank < 1
+        or lr <= 0
+        or prior_weight < 0
+        or not math.isfinite(anchor_weight)
+        or anchor_weight < 0
+    ):
         raise ValueError("invalid writer adaptation settings")
+    sites = list(_adapter_sites(model, target_modules))
     effective_prior = prior_weight / len(ref_samples)
     requires_grad = {p: p.requires_grad for p in model.parameters()}
     modes = {m: m.training for m in model.modules()}
     originals, params = [], []
     try:
         model.eval().requires_grad_(False)
-        for block in model.blocks:
-            for name in ("qkv", "proj"):
-                base = getattr(block.attn, name)
-                adapter = LoRALinear(base, rank)
-                originals.append((block.attn, name, base))
-                setattr(block.attn, name, adapter)
-                params.extend([adapter.A, adapter.B])
+        anchors = []
+        if anchor_weight and steps:
+            with autocast(model.device.type, amp_bf16):
+                anchors = _velocity_anchors(model, ref_samples, anchor_texts)
+        for module, name in sites:
+            base = getattr(module, name)
+            adapter = LoRALinear(base, rank)
+            originals.append((module, name, base))
+            setattr(module, name, adapter)
+            params.extend([adapter.A, adapter.B])
         optimizer = torch.optim.Adam(params, lr=lr)
         # Reuse one batch per held-out word. The one-shot mask changes each step.
         batches = {}
@@ -78,6 +160,9 @@ def adapt_writer_lora(
                 optimizer.zero_grad(set_to_none=True)
                 with autocast(model.device.type, amp_bf16):
                     loss = model.loss(batch)["loss"]
+                    if anchors:
+                        inputs, frozen = anchors[step % len(anchors)]
+                        loss = loss + anchor_weight * F.mse_loss(model(*inputs)[0], frozen)
                 if effective_prior:
                     loss = loss + effective_prior * sum(p.square().sum() for p in params)
                 loss.backward()

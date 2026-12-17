@@ -1,0 +1,30 @@
+extends: champ_v2_static.yaml
+exp_id: v3_main_45m
+model_args:
+  d: 512
+  depth: 12
+  heads: 8
+  max_ref_len: 1024
+  max_seq_len: 1280
+  static_reference: true
+  prefix_lm_mask: false
+  boundary_jitter: 0.08
+max_steps: 40000
+batch_size: 64
+micro_batch_size: 32
+lr: 0.0003
+warmup_steps: 1000
+ema_decay: 0.999
+pretrain_synthetic_steps: 2000
+train_k_min: 1
+train_k_max: 15
+derender_noise_prob: 0.35
+auto_num_train_writers: true
+extra_cache_dirs: [data/processed/cache/iam_r2_abs]
+sampling:
+  nfe: 40
+  solver: euler
+  cfg_text: 2.0
+  cfg_style: 2.5
+  style_cfg_interval: null
+  decode_guardrails: false

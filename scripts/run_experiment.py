@@ -13,6 +13,7 @@ from itertools import accumulate
 from pathlib import Path
 from time import perf_counter
 
+import numpy as np
 import torch
 import yaml
 
@@ -22,7 +23,7 @@ from handwriting.data.augment import (
     PairConsistentAugmentor,
 )
 from handwriting.data.brush import load_frozen_dataset
-from handwriting.data.cache import CachedStrokeDataset, affine_pair, fit_stroke
+from handwriting.data.cache import CachedStrokeDataset, affine_pair, derender_noise, fit_stroke
 from handwriting.data.glyphs import GLYPHS
 from handwriting.data.synthetic import SyntheticWriterGenerator
 from handwriting.eval.online_htr import CharVocab, OnlineCTCHTR
@@ -42,11 +43,12 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--device", choices=DEVICES)
-    parser.add_argument("--split", choices=["val", "test"])
+    parser.add_argument("--split", "--eval-split", choices=["val", "test"])
     parser.add_argument("--exp-id")
     parser.add_argument("--data-dir")
     parser.add_argument("--eval-dir")
     parser.add_argument("--cache-dir")
+    parser.add_argument("--extra-cache-dirs", nargs="+")
     parser.add_argument("--output-root")
     parser.add_argument("--init-checkpoint")
     parser.add_argument("--eval-only", action="store_true", default=None)
@@ -97,7 +99,13 @@ def parse_args(argv=None):
         oracle_duration_diag=False,
     )
     cfg.update(config)
+    if "eval_split" in config:
+        cfg["split"] = config["eval_split"]
     cfg.update({k: v for k, v in args.items() if v is not None})
+    if cfg["split"] not in ("val", "test"):
+        parser.error("eval_split must be val or test")
+    if cfg.get("extra_cache_dirs") and not cfg.get("cache_dir"):
+        parser.error("extra_cache_dirs requires a primary cache_dir")
     name = cfg["exp_id"]
     if not valid_exp_id(name):
         parser.error("invalid or reserved experiment ID")
@@ -107,7 +115,9 @@ def parse_args(argv=None):
         parser.error("min_style_top1 must be between 0 and 1")
     if not 0 <= cfg["ema_decay"] < 1:
         parser.error("ema_decay must be in [0, 1)")
-    if cfg.get("kill_step") and not cfg.get("model_args", {}).get("num_train_writers"):
+    if cfg.get("kill_step") and not (
+        cfg.get("model_args", {}).get("num_train_writers") or cfg.get("auto_num_train_writers")
+    ):
         parser.error("kill_step requires a writer classifier")
     for key in (
         "max_steps",
@@ -237,70 +247,193 @@ def load_cache(cfg, splits):
     return dataset
 
 
+def _extra_train_writers(dataset, primary, seen):
+    """Validate shared normalization and restrict extras to their training partition."""
+    stats, base = dataset.stats, primary.stats
+    resolution = "step" if base.representation == "r1_abs" else "eps"
+    if (
+        stats.representation != base.representation
+        or stats.w_bar != base.w_bar
+        or not np.array_equal(stats.mean, base.mean)
+        or not np.array_equal(stats.std, base.std)
+        or getattr(dataset, resolution) != getattr(primary, resolution)
+    ):
+        raise ValueError("extra cache normalization or resolution mismatch")
+    present = {s.writer_id for s in dataset}
+    if seen & present:
+        raise ValueError("duplicate writer ID across corpora, prefix extra writer IDs")
+    seen.update(present)
+    train = dataset.train_writers & present
+    path = dataset.directory / "splits.json"
+    if path.exists():
+        partition = json.loads(path.read_text())
+        allowed = set(partition["train"])
+        held_out = set(partition.get("val", ())) | set(partition.get("test", ()))
+        if allowed & held_out or not (allowed & present) <= train:
+            raise ValueError("extra cache split mismatch")
+        train &= allowed
+    return sorted(train)
+
+
+class _CachedCorpora:
+    """Resolve the writer order once, before sizing the classifier and sampling pairs."""
+
+    def __init__(self, dataset, splits, cfg):
+        if (
+            isinstance(dataset, (list, tuple))
+            and dataset
+            and isinstance(dataset[0], CachedStrokeDataset)
+        ):
+            primary, *extras = dataset
+        else:
+            primary = dataset
+            extras = [CachedStrokeDataset(path) for path in cfg.get("extra_cache_dirs") or ()]
+        self.datasets = [primary, *extras]
+        self.writer_ids = list(splits["train"])
+        seen = set(self.writer_ids).union(splits.get("val", ()), splits.get("test", ()))
+        for ds in extras:
+            self.writer_ids.extend(_extra_train_writers(ds, primary, seen))
+
+
 class _CachedDraws:
     def __init__(self, cfg):
-        self.k = cfg["train_k"]
-        self.size = cfg.get("micro_batch_size", cfg["batch_size"])
+        self.k = cfg.get("train_k", 5)
+        self.k_min, self.k_max = cfg.get("train_k_min"), cfg.get("train_k_max")
+        if self.k_min is not None or self.k_max is not None:
+            if (
+                not all(type(k) is int for k in (self.k_min, self.k_max))
+                or not 1 <= self.k_min <= self.k_max
+            ):
+                raise ValueError("require 1 <= train_k_min <= train_k_max")
+        self.noise_prob = cfg.get("derender_noise_prob", 0.0)
+        if not 0 <= self.noise_prob <= 1:
+            raise ValueError("derender_noise_prob must be in [0, 1]")
+        self.size = cfg.get("micro_batch_size") or cfg["batch_size"]
         self.pending = []
         self.rng = random.Random(cfg["seed"])
         self.dropout = (
-            CharacterDropoutCurriculum(seed=cfg["seed"] + 1) if cfg["character_dropout"] else None
+            CharacterDropoutCurriculum(seed=cfg["seed"] + 1)
+            if cfg.get("character_dropout")
+            else None
         )
 
     def draw(self, synthetic, progress):
         rng = self.rng
         for _ in range(100):
             group, target = self._next_pair()
-            refs = [s for s in rng.sample(group, min(self.k + 1, len(group))) if s is not target][
-                : self.k
-            ]
+            k = self.k if self.k_min is None else rng.randint(self.k_min, self.k_max)
+            refs = [s for s in rng.sample(group, min(k + 1, len(group))) if s is not target][:k]
             if self.dropout:
                 refs, target = self.dropout(refs, target, fraction=0.3 * min(1, progress * 2))
             if refs:
                 break
         else:
             raise ValueError("character dropout exhausted cached references")
-        return affine_pair(
+        refs, target = affine_pair(
             refs,
             target,
             slant=rng.uniform(-10, 10),
             sx=rng.uniform(0.9, 1.1),
             sy=rng.uniform(0.9, 1.1),
         )
+        if self.noise_prob:
+            refs = [derender_noise(r, rng) if rng.random() < self.noise_prob else r for r in refs]
+            if rng.random() < 0.25 * self.noise_prob:
+                target = derender_noise(target, rng)
+        return refs, target
+
+
+def _disjoint_targets(group, max_target_len):
+    """Exclude any phrase that contains the held-out ink, in either direction."""
+    if not any(s.word_ids for s in group):
+        for target in group:
+            if len(target.pen) <= max_target_len:
+                yield target, ()
+        return
+
+    by_word = defaultdict(set)
+    for s in group:
+        for word_id in s.word_ids or (s.sample_id,):
+            by_word[word_id].add(s.sample_id)
+    for target in group:
+        if len(target.pen) > max_target_len:
+            continue
+        overlap = set()
+        for word_id in target.word_ids or (target.sample_id,):
+            overlap.update(by_word[word_id])
+        overlap.discard(target.sample_id)
+        if len(overlap) < len(group) - 1:
+            yield target, overlap
+
+
+def _buckets(groups, weights, max_target_len):
+    """Choose one length bucket per microbatch, with equal mass per writer before weighting."""
+    buckets = defaultdict(list)
+    for writer, group in groups.items():
+        if len(group) < 2 or not weights[writer]:
+            continue
+        targets = list(_disjoint_targets(group, max_target_len))
+        for target, overlap in targets:
+            buckets[(len(target.pen) - 1) // 32].append(
+                (group, target, overlap, weights[writer] / len(targets))
+            )
+    if not buckets:
+        raise ValueError("no eligible cached training pairs")
+    choices = [(rows, list(accumulate(row[-1] for row in rows))) for rows in buckets.values()]
+    return choices, [cumulative[-1] for _, cumulative in choices]
 
 
 class CachedPairs(_CachedDraws):
-    """Keep full transcripts, reserving the fixed reference budget even for long prompts."""
+    """Sample disjoint same-writer pairs from the primary and optional extra caches."""
 
-    def __init__(self, dataset, splits, cfg, max_target_len):
+    def __init__(self, dataset=None, splits=None, cfg=None, max_target_len=None, *, datasets=None):
         super().__init__(cfg)
-        groups = defaultdict(list)
-        allowed = set(splits["train"])
-        for s in dataset:
-            if s.writer_id in allowed and s.text and len(s.pen):
-                groups[s.writer_id].append(s)
-        # Group similar target lengths so padding costs at most 31 tokens.
-        # Equal total mass per writer preserves writer-uniform sampling.
-        buckets = defaultdict(list)
-        for group in groups.values():
-            targets = [s for s in group if len(s.pen) <= max_target_len]
-            if len(group) > 1:
-                for target in targets:
-                    buckets[(len(target.pen) - 1) // 32].append((group, target, 1 / len(targets)))
-        if not buckets:
-            raise ValueError("no eligible cached training pairs")
-        self.buckets = []
-        self.weights = []
-        for rows in buckets.values():
-            cumulative = list(accumulate(weight for _, _, weight in rows))
-            self.buckets.append((rows, cumulative))
-            self.weights.append(cumulative[-1])
+        corpora = dataset if datasets is None else datasets
+        if not isinstance(corpora, _CachedCorpora):
+            corpora = _CachedCorpora(corpora, splits, cfg)
+        datasets = corpora.datasets
+        self.train_writer_ids = corpora.writer_ids
+        allowed = set(self.train_writer_ids)
+        weights = cfg.get("corpus_weights")
+        if weights is None:
+            weights = [1.0] * len(datasets)
+        if len(weights) != len(datasets) or not all(math.isfinite(w) and w >= 0 for w in weights):
+            raise ValueError("expected one nonnegative weight per corpus including primary")
+        self.finetune = cfg.get("finetune_only_primary_frac", 0.0)
+        if not 0 <= self.finetune <= 1:
+            raise ValueError("finetune_only_primary_frac must be in [0, 1]")
+        groups, writer_weights = defaultdict(list), {}
+        cvl = set()
+        for ds, weight in zip(datasets, weights, strict=True):
+            directory = getattr(ds, "directory", None)
+            is_cvl = directory is not None and directory.name.lower().startswith("cvl")
+            for s in ds:
+                if s.writer_id in allowed and s.text and len(s.pen):
+                    groups[s.writer_id].append(s)
+                    writer_weights[s.writer_id] = weight
+                    if is_cvl or str(s.writer_id).lower().startswith("cvl_"):
+                        cvl.add(s.writer_id)
+        self.mixed = _buckets(groups, writer_weights, max_target_len)
+        self.primary = self.mixed
+        if self.finetune and cvl:
+            primary = {w: g for w, g in groups.items() if w not in cvl}
+            self.primary = _buckets(primary, writer_weights, max_target_len)
+        self.active = self.mixed
+
+    def draw(self, synthetic, progress):
+        active = self.primary if self.finetune and progress >= 1 - self.finetune else self.mixed
+        if active is not self.active:
+            self.pending.clear()
+            self.active = active
+        return super().draw(synthetic, progress)
 
     def _next_pair(self):
         if not self.pending:
-            rows, weights = self.rng.choices(self.buckets, self.weights)[0]
+            rows, weights = self.rng.choices(*self.active)[0]
             self.pending = self.rng.choices(rows, cum_weights=weights, k=self.size)
-        group, target, _ = self.pending.pop()
+        group, target, overlap, _ = self.pending.pop()
+        if overlap:
+            group = [s for s in group if s.sample_id not in overlap]
         return group, target
 
 
@@ -329,7 +462,7 @@ class SyntheticPairs(_CachedDraws):
         group = []
         targets = []
         # Keep long phrases as references, but always reserve room for a target.
-        size = min(self.k + 1, 8)
+        size = self.k_max + 1 if self.k_max is not None else min(self.k + 1, 8)
         for _ in range(100):
             sample = self.fit(writer.generate(rng.choice(self.texts)))
             if len(sample.pen) <= self.cap:
@@ -413,7 +546,7 @@ def train(model, pairs, cfg, *, audit=None, on_log=None, pretrain_pairs=None, em
     prepare = model.prepare_cached_batch if cfg.get("cache_dir") else model.prepare_batch
     started = timestamp(device)
     step = 0
-    brush_indices = model.writer_indices
+    train_indices = model.writer_indices
     classifier = model.style_encoder.classifier
     with ThreadPoolExecutor(max_workers=1) as pool:
         for synthetic in (True, False):
@@ -421,10 +554,12 @@ def train(model, pairs, cfg, *, audit=None, on_log=None, pretrain_pairs=None, em
                 continue
             minutes = pre_minutes if synthetic else (total_minutes or 0) - pre_minutes
             steps = pre_steps if synthetic else (limit - step if limit else None)
-            phase = "synthetic" if synthetic else "brush"
+            phase = (
+                "synthetic" if synthetic else ("mixed" if cfg.get("extra_cache_dirs") else "brush")
+            )
             if pre_steps and classifier is not None:
-                # Synthetic IDs have no correspondence to the frozen BRUSH IDs.
-                model.writer_indices = {} if synthetic else brush_indices
+                # Synthetic IDs have no correspondence to the real training writers.
+                model.writer_indices = {} if synthetic else train_indices
                 if synthetic:
                     head = torch.nn.Linear(
                         classifier.in_features, cfg["pretrain_synthetic_writers"], bias=False
@@ -443,6 +578,8 @@ def train(model, pairs, cfg, *, audit=None, on_log=None, pretrain_pairs=None, em
                 progress = max(
                     i / steps if steps else 0, elapsed / (60 * minutes) if minutes else 0
                 )
+                if not synthetic and limit and cfg.get("finetune_only_primary_frac"):
+                    progress = step / limit
                 if limit and "warmup_steps" in cfg:
                     for param_group in optimizer.param_groups:
                         param_group["lr"] = cosine_lr(cfg["lr"], step, limit, cfg["warmup_steps"])
@@ -563,6 +700,9 @@ def score(model, groups, evaluators, cfg, adapt, train_time, grid, *, cache=None
                 rank=cfg.get("tta_rank", 4),
                 lr=cfg.get("tta_lr", 1e-3),
                 prior_weight=cfg.get("tta_prior_weight", 1e-2),
+                target_modules=cfg.get("tta_target_modules"),
+                anchor_weight=cfg.get("tta_anchor_weight", 0.0),
+                anchor_texts=cfg.get("tta_anchor_texts"),
                 amp_bf16=bf16,
             )
             if adapt
@@ -659,7 +799,7 @@ def plot_curve(curve, output, rank=4):
     fig.savefig(output / "adaptation_curve.png", dpi=160)
 
 
-def load_initial_weights(model, cfg, saved=None):
+def load_initial_weights(model, cfg, saved=None, *, allow_classifier_resize=False):
     """Warm-start the generator only, retaining this run's evaluation settings."""
     if saved is None:
         saved = torch.load(cfg["init_checkpoint"], map_location="cpu", weights_only=True)
@@ -682,6 +822,16 @@ def load_initial_weights(model, cfg, saved=None):
         for key in ("stats_mean", "stats_std", "w_bar"):
             if not torch.allclose(state[key], getattr(model, key).cpu()):
                 raise ValueError("checkpoint normalization mismatch")
+    if (allow_classifier_resize or cfg.get("allow_classifier_resize")) and not cfg.get("eval_only"):
+        key = "style_encoder.classifier.weight"
+        head = model.style_encoder.classifier
+        if (
+            head is not None
+            and key in state
+            and state[key].shape[1:] == head.weight.shape[1:]
+            and state[key].size(0) != head.out_features
+        ):
+            state = state | {key: head.weight.detach()}
     model.load_state_dict(state, strict=True)
 
 
@@ -724,8 +874,19 @@ def main():
     dataset = load_cache(cfg, splits) if cfg.get("cache_dir") else None
     if dataset is not None:
         options["stats"] = dataset.stats
+    writer_ids = splits["train"]
+    if cfg["eval_only"]:
+        writer_ids = saved.get("config", {}).get("train_writer_ids", writer_ids)
+    else:
+        if dataset is not None:
+            corpora = _CachedCorpora(dataset, splits, cfg)
+            writer_ids = corpora.writer_ids
+        if cfg.get("extra_cache_dirs") or cfg.get("auto_num_train_writers"):
+            cfg["train_writer_ids"] = writer_ids
+        if cfg.get("auto_num_train_writers"):
+            options["num_train_writers"] = cfg["model_args"]["num_train_writers"] = len(writer_ids)
     model = generator(vocab, **options).to(cfg["device"])
-    model.writer_indices = {writer: i for i, writer in enumerate(splits["train"])}
+    model.writer_indices = {writer: i for i, writer in enumerate(writer_ids)}
     if cfg.get("init_checkpoint"):
         load_initial_weights(model, cfg, saved)
         del saved
@@ -749,7 +910,7 @@ def main():
         if dataset is None:
             pairs = TrainingPairs(train_data, cfg)
         else:
-            pairs = CachedPairs(dataset, splits, cfg, model.max_target_len)
+            pairs = CachedPairs(corpora, splits, cfg, model.max_target_len)
             if cfg["pretrain_synthetic_steps"] and cfg.get("max_steps", 2) > 1:
                 pretrain_pairs = synthetic_pairs(train_data, dataset, cfg, model.max_target_len)
         checkpoint.mkdir(parents=True)

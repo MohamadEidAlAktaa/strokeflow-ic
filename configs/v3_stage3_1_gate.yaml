@@ -1,0 +1,18 @@
+extends: champ_v2_static.yaml
+exp_id: v3_stage3_1_gate
+init_checkpoint: /vol/runs/champ_v2_static/checkpoints/champ_v2_static/model.pt
+max_steps: 3000
+pretrain_synthetic_steps: 0
+train_k_min: 1
+train_k_max: 10
+derender_noise_prob: 0.35
+auto_num_train_writers: true
+allow_classifier_resize: true
+extra_cache_dirs: [data/processed/cache/iam_r2_abs]
+sampling:
+  nfe: 40
+  solver: euler
+  cfg_text: 2.0
+  cfg_style: 2.5
+  style_cfg_interval: null
+  decode_guardrails: false

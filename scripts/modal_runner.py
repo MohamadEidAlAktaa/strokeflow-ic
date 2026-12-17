@@ -60,6 +60,10 @@ def split_hash():
     return json.loads((ROOT / "experiments/brush_split_hash.json").read_text())["split_hash"]
 
 
+def _extra_cache_paths(cfg):
+    return [str(MOUNT / path) for path in cfg.get("extra_cache_dirs") or ()]
+
+
 def sync_data():
     """Volume paths are relative to the mount. Never replace an existing input."""
     existing = {entry.path.lstrip("/"): entry.size for entry in vol.listdir("/", recursive=True)}
@@ -138,6 +142,8 @@ def run_experiment_remote(
     # MDN and legacy relative-coordinate arms train from raw R1/R2 samples.
     if cfg.get("cache_dir"):
         command.extend(["--cache-dir", str(MOUNT / INPUTS[1])])
+    if cfg.get("extra_cache_dirs"):
+        command.extend(["--extra-cache-dirs", *_extra_cache_paths(cfg)])
     if max_steps is not None:
         command.extend(["--max-steps", str(max_steps)])
     if init_checkpoint:
@@ -164,6 +170,12 @@ def save_result(exp_id, metrics, files, expected, commit):
     from PIL import Image
 
     cfg = yaml.safe_load(files["config.yaml"])
+    if expected.get("auto_num_train_writers") and not expected.get("eval_only"):
+        writers = cfg.get("train_writer_ids", [])
+        if writers and len(set(writers)) == len(writers):
+            expected = expected | {
+                "model_args": dict(expected["model_args"], num_train_writers=len(writers))
+            }
     if any(cfg.get(key) != value for key, value in expected.items()):
         raise ValueError(f"{exp_id} returned an unexpected configuration or split")
     names = ARTIFACTS | CURVE if cfg.get("sweep_k") else ARTIFACTS
@@ -220,7 +232,7 @@ def main(
     skip_sync: bool = False,
     max_steps: int | None = None,
     max_targets_per_writer: int = 15,
-    split: Literal["val", "test"] = "val",
+    split: Literal["val", "test"] | None = None,
     exp_suffix: str = "",
     append_ledger: bool = True,
     init_checkpoint: str = "",
@@ -239,7 +251,7 @@ def main(
     if not configs.strip():
         raise ValueError("provide --configs or --sync-only")
     if (
-        split not in ("val", "test")
+        split not in (None, "val", "test")
         or max_targets_per_writer < 1
         or (max_steps is not None and max_steps < 1)
     ):
@@ -291,13 +303,14 @@ def main(
         if exp_id in taken or (ROOT / "outputs" / exp_id).exists():
             raise ValueError(f"duplicate experiment {exp_id}, choose a new --exp-suffix")
         taken.add(exp_id)
+        eval_split = split or cfg.get("eval_split", "val")
         jobs.append(
             (
                 path.relative_to(ROOT).as_posix(),
                 exp_id,
                 max_steps,
                 max_targets_per_writer,
-                split,
+                eval_split,
                 cfg.get("init_checkpoint"),
                 cfg.get("eval_only", False),
                 kill_step,
@@ -310,13 +323,15 @@ def main(
             exp_id=exp_id,
             device="cuda",
             no_ledger=True,
-            split=split,
+            split=eval_split,
             max_targets_per_writer=max_targets_per_writer,
             split_hash=split_hash(),
             output_root=str(MOUNT / "runs" / exp_id),
         )
         if cfg.get("cache_dir"):
             expected[exp_id]["cache_dir"] = str(MOUNT / INPUTS[1])
+        if cfg.get("extra_cache_dirs"):
+            expected[exp_id]["extra_cache_dirs"] = _extra_cache_paths(cfg)
         if max_steps is not None:
             expected[exp_id]["max_steps"] = max_steps
 
