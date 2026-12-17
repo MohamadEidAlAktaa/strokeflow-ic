@@ -4,10 +4,10 @@ import json
 import math
 import subprocess
 import sys
+import threading
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Literal
 
 import modal
 
@@ -91,7 +91,7 @@ def sync_data():
     image=image,
     gpu="L40S",
     volumes={"/vol": vol},
-    timeout=5400,
+    timeout=43200,
     min_containers=0,
     single_use_containers=True,
 )
@@ -106,6 +106,8 @@ def run_experiment_remote(
     kill_step=None,
     min_style_top1=None,
     sampling_overrides=None,
+    resume=False,
+    save_every=None,
 ):
     """Persist the full run and send only the comparison artifacts back to the caller."""
     from handwriting.experiment import read_config, valid_exp_id
@@ -148,6 +150,10 @@ def run_experiment_remote(
         command.extend(["--max-steps", str(max_steps)])
     if init_checkpoint:
         command.extend(["--init-checkpoint", init_checkpoint])
+    if resume:
+        command.extend(["--resume-checkpoint", "auto"])
+    if save_every is not None:
+        command.extend(["--save-every", str(save_every)])
     for key, value in (sampling_overrides or {}).items():
         command.extend(["--" + key.replace("_", "-"), str(value)])
     if eval_only:
@@ -156,7 +162,22 @@ def run_experiment_remote(
         command.extend(["--kill-step", str(kill_step)])
     if min_style_top1 is not None:
         command.extend(["--min-style-top1", str(min_style_top1)])
-    subprocess.run(command, cwd=ROOT, check=True)
+    stop = threading.Event()
+
+    def commit_periodically():
+        while not stop.wait(600):
+            try:
+                vol.commit()
+            except Exception as exc:
+                print(f"Periodic volume commit failed for {exp_id}: {exc}", flush=True)
+
+    thread = threading.Thread(target=commit_periodically, daemon=True)
+    thread.start()
+    try:
+        subprocess.run(command, cwd=ROOT, check=True)
+    finally:
+        stop.set()
+        thread.join()
     vol.commit()
     output = root / "outputs" / exp_id
     names = ARTIFACTS | CURVE if cfg.get("sweep_k") else ARTIFACTS
@@ -202,7 +223,11 @@ def save_result(exp_id, metrics, files, expected, commit):
     with TemporaryDirectory(dir=output.parent) as tmp:
         for name, data in files.items():
             (Path(tmp) / name).write_bytes(data)
-        Path(tmp).rename(output)
+        if expected.get("resume_checkpoint") and output.is_dir():
+            for name in files:
+                (Path(tmp) / name).replace(output / name)
+        else:
+            Path(tmp).rename(output)
     if commit:
         from handwriting.eval.suite import append_ledger_row
 
@@ -242,6 +267,9 @@ def main(
     eval_only: bool = False,
     kill_step: int | None = None,
     min_style_top1: float | None = None,
+    gpu: str = "L40S",
+    resume: bool = False,
+    save_every: int | None = None,
 ):
     if sync_only:
         if skip_sync:
@@ -250,6 +278,8 @@ def main(
         return
     if not configs.strip():
         raise ValueError("provide --configs or --sync-only")
+    if save_every is not None and save_every < 0:
+        raise ValueError("save_every must be nonnegative")
     if (
         split not in ("", "val", "test")
         or max_targets_per_writer < 1
@@ -291,6 +321,8 @@ def main(
                 cfg.pop("cfg_sweep", None)
         if eval_only:
             cfg["eval_only"] = True
+        if resume and cfg.get("eval_only"):
+            raise ValueError("cannot resume an evaluation-only run")
         if cfg.get("eval_only") and not cfg.get("init_checkpoint"):
             raise ValueError("--eval-only requires --init-checkpoint")
         if kill_step is not None:
@@ -300,7 +332,7 @@ def main(
         exp_id = cfg["exp_id"] + exp_suffix
         if not valid_exp_id(exp_id):
             raise ValueError("invalid or reserved experiment ID")
-        if exp_id in taken or (ROOT / "outputs" / exp_id).exists():
+        if exp_id in taken or (not resume and (ROOT / "outputs" / exp_id).exists()):
             raise ValueError(f"duplicate experiment {exp_id}, choose a new --exp-suffix")
         taken.add(exp_id)
         eval_split = split or cfg.get("eval_split", "val")
@@ -316,6 +348,7 @@ def main(
                 kill_step,
                 min_style_top1,
                 overrides,
+                *((resume, save_every) if resume or save_every is not None else ()),
             )
         )
         expected[exp_id] = dict(
@@ -327,6 +360,8 @@ def main(
             max_targets_per_writer=max_targets_per_writer,
             split_hash=split_hash(),
             output_root=str(MOUNT / "runs" / exp_id),
+            save_every=save_every if save_every is not None else cfg.get("save_every", 0),
+            resume_checkpoint="auto" if resume else cfg.get("resume_checkpoint"),
         )
         if cfg.get("cache_dir"):
             expected[exp_id]["cache_dir"] = str(MOUNT / INPUTS[1])
@@ -342,7 +377,10 @@ def main(
         sync_data()
 
     results, failures = {}, []
-    responses = run_experiment_remote.starmap(jobs, return_exceptions=True)
+    worker = run_experiment_remote
+    if gpu != "L40S":
+        worker = worker.with_options(gpu=gpu)
+    responses = worker.starmap(jobs, return_exceptions=True)
     for job, response in zip(jobs, responses, strict=True):
         requested = job[1]
         try:

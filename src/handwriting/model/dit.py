@@ -158,6 +158,8 @@ class StrokeFlowIC(ConditionedGenerator):
         writer_id_loss_weight=0.0,
         supcon_loss_weight=0.0,
         text_dim=64,
+        text_encoder_layers: int = 0,
+        word_boundary_embed: bool = False,
         max_seq_len=1024,
         max_ref_len=512,
         alignment="soft_gaussian",
@@ -198,6 +200,8 @@ class StrokeFlowIC(ConditionedGenerator):
             scale=scale,
             margin=margin,
             margin_warmup_steps=margin_warmup_steps,
+            text_encoder_layers=text_encoder_layers,
+            word_boundary_embed=word_boundary_embed,
         )
         if pen_mode is None:
             pen_mode = "factorized" if self.absolute else "dequantize"

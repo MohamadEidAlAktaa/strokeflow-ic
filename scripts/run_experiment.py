@@ -3,6 +3,7 @@
 import argparse
 import json
 import math
+import os
 import random
 import subprocess
 from collections import defaultdict
@@ -51,6 +52,8 @@ def parse_args(argv=None):
     parser.add_argument("--extra-cache-dirs", nargs="+")
     parser.add_argument("--output-root")
     parser.add_argument("--init-checkpoint")
+    parser.add_argument("--resume-checkpoint")
+    parser.add_argument("--save-every", type=int)
     parser.add_argument("--eval-only", action="store_true", default=None)
     parser.add_argument("--kill-step", type=int)
     parser.add_argument("--min-style-top1", type=float)
@@ -96,6 +99,12 @@ def parse_args(argv=None):
         pretrain_synthetic_writers=5000,
         widened_synthetic_style=False,
         ema_decay=0.0,
+        derender_noise_target_prob=0.0,
+        derender_noise_jitter_std=0.012,
+        derender_noise_split_prob=0.06,
+        derender_noise_handle_noise=0.02,
+        save_every=0,
+        resume_checkpoint=None,
         oracle_duration_diag=False,
     )
     cfg.update(config)
@@ -111,6 +120,10 @@ def parse_args(argv=None):
         parser.error("invalid or reserved experiment ID")
     if cfg["eval_only"] and not cfg.get("init_checkpoint"):
         parser.error("--eval-only requires --init-checkpoint")
+    if cfg["eval_only"] and cfg["resume_checkpoint"]:
+        parser.error("cannot resume an evaluation-only run")
+    if type(cfg["save_every"]) is not int or cfg["save_every"] < 0:
+        parser.error("save_every must be a nonnegative integer")
     if not 0 <= cfg["min_style_top1"] <= 1:
         parser.error("min_style_top1 must be between 0 and 1")
     if not 0 <= cfg["ema_decay"] < 1:
@@ -207,19 +220,39 @@ class TrainingPairs:
         self.dropout = CharacterDropoutCurriculum(seed=seed + 1)
         self.noise = DerenderingNoiseAugmentor(seed=seed + 2)
 
+    def _writer(self, i):
+        if i not in self.writers:
+            self.writers[i] = SyntheticWriterGenerator(
+                self.cfg["seed"] + i,
+                widened_style=self.cfg.get("widened_synthetic_style", False),
+            )
+        return self.writers[i]
+
+    def state_dict(self):
+        return dict(
+            rng=self.rng.getstate(),
+            affine=self.affine.rng.bit_generator.state,
+            dropout=self.dropout.rng.bit_generator.state,
+            noise=self.noise.rng.bit_generator.state,
+            writers={i: (w.count, w.rng.bit_generator.state) for i, w in self.writers.items()},
+        )
+
+    def load_state_dict(self, state):
+        self.rng.setstate(state["rng"])
+        self.affine.rng.bit_generator.state = state["affine"]
+        self.dropout.rng.bit_generator.state = state["dropout"]
+        self.noise.rng.bit_generator.state = state["noise"]
+        for i, (count, rng) in state["writers"].items():
+            writer = self._writer(i)
+            writer.count, writer.rng.bit_generator.state = count, rng
+
     def draw(self, synthetic, progress):
         k = self.cfg["train_k"]
         for _ in range(100):
             if synthetic:
                 i = self.rng.randrange(self.cfg["pretrain_synthetic_writers"])
-                if i not in self.writers:
-                    self.writers[i] = SyntheticWriterGenerator(
-                        self.cfg["seed"] + i,
-                        widened_style=self.cfg.get("widened_synthetic_style", False),
-                    )
-                words = [
-                    self.writers[i].generate(self.rng.choice(self.words)) for _ in range(k + 1)
-                ]
+                writer = self._writer(i)
+                words = [writer.generate(self.rng.choice(self.words)) for _ in range(k + 1)]
             else:
                 group = self.rng.choice(self.groups)
                 words = self.rng.sample(group, min(k + 1, len(group)))
@@ -306,16 +339,38 @@ class _CachedDraws:
             ):
                 raise ValueError("require 1 <= train_k_min <= train_k_max")
         self.noise_prob = cfg.get("derender_noise_prob", 0.0)
-        if not 0 <= self.noise_prob <= 1:
-            raise ValueError("derender_noise_prob must be in [0, 1]")
+        self.target_noise_prob = cfg.get("derender_noise_target_prob", 0.0)
+        if not (0 <= self.noise_prob <= 1 and 0 <= self.target_noise_prob <= 1):
+            raise ValueError("derender noise probabilities must be in [0, 1]")
+        self.noise_args = {
+            key: cfg[f"derender_noise_{key}"]
+            for key in ("jitter_std", "split_prob", "handle_noise")
+            if f"derender_noise_{key}" in cfg
+        }
         self.size = cfg.get("micro_batch_size") or cfg["batch_size"]
         self.pending = []
         self.rng = random.Random(cfg["seed"])
+        self.noise_rng = random.Random(cfg["seed"] + 2)
         self.dropout = (
             CharacterDropoutCurriculum(seed=cfg["seed"] + 1)
             if cfg.get("character_dropout")
             else None
         )
+
+    def state_dict(self):
+        return dict(
+            rng=self.rng.getstate(),
+            noise=self.noise_rng.getstate(),
+            dropout=self.dropout.rng.bit_generator.state if self.dropout else None,
+            pending=self.pending,
+        )
+
+    def load_state_dict(self, state):
+        self.rng.setstate(state["rng"])
+        self.noise_rng.setstate(state["noise"])
+        if self.dropout:
+            self.dropout.rng.bit_generator.state = state["dropout"]
+        self.pending = state["pending"]
 
     def draw(self, synthetic, progress):
         rng = self.rng
@@ -336,10 +391,15 @@ class _CachedDraws:
             sx=rng.uniform(0.9, 1.1),
             sy=rng.uniform(0.9, 1.1),
         )
+        # Reference corruption must not change subsequent targets or affine draws.
+        rng = self.noise_rng
         if self.noise_prob:
-            refs = [derender_noise(r, rng) if rng.random() < self.noise_prob else r for r in refs]
-            if rng.random() < 0.25 * self.noise_prob:
-                target = derender_noise(target, rng)
+            refs = [
+                derender_noise(r, rng, **self.noise_args) if rng.random() < self.noise_prob else r
+                for r in refs
+            ]
+        if self.target_noise_prob and rng.random() < self.target_noise_prob:
+            target = derender_noise(target, rng, **self.noise_args)
         return refs, target
 
 
@@ -420,6 +480,13 @@ class CachedPairs(_CachedDraws):
             self.primary = _buckets(primary, writer_weights, max_target_len)
         self.active = self.mixed
 
+    def state_dict(self):
+        return super().state_dict() | {"primary": self.active is self.primary}
+
+    def load_state_dict(self, state):
+        super().load_state_dict(state)
+        self.active = self.primary if state["primary"] else self.mixed
+
     def draw(self, synthetic, progress):
         active = self.primary if self.finetune and progress >= 1 - self.finetune else self.mixed
         if active is not self.active:
@@ -428,10 +495,16 @@ class CachedPairs(_CachedDraws):
         return super().draw(synthetic, progress)
 
     def _next_pair(self):
+        buckets, masses = self.active
         if not self.pending:
-            rows, weights = self.rng.choices(*self.active)[0]
-            self.pending = self.rng.choices(rows, cum_weights=weights, k=self.size)
-        group, target, overlap, _ = self.pending.pop()
+            # Keep only indices in the resume file, never the underlying corpus.
+            bucket = self.rng.choices(range(len(buckets)), masses)[0]
+            rows, weights = buckets[bucket]
+            indices = self.rng.choices(range(len(rows)), cum_weights=weights, k=self.size)
+            self.pending = [(bucket, index) for index in indices]
+        bucket, index = self.pending.pop()
+        rows, _ = buckets[bucket]
+        group, target, overlap, _ = rows[index]
         if overlap:
             group = [s for s in group if s.sample_id not in overlap]
         return group, target
@@ -474,17 +547,22 @@ class SyntheticPairs(_CachedDraws):
                 return group, targets
         raise ValueError("no eligible synthetic targets within the token budget")
 
+    def _cached_writer(self, i):
+        if i not in self.cache:
+            self.cache[i] = self._writer(i)
+        return self.cache[i]
+
     def _next_pair(self):
         if not self.pending:
             i = self.rng.randrange(self.cfg["pretrain_synthetic_writers"])
-            if i not in self.cache:
-                self.cache[i] = self._writer(i)
-            group, targets = self.cache[i]
+            _, targets = self._cached_writer(i)
             # Two distinct queries per writer amortize cold fits and provide
             # same-writer positives for the contrastive loss.
-            for target in self.rng.sample(targets, min(2, len(targets))):
-                self.pending.append((group, target))
-        return self.pending.pop()
+            for index in self.rng.sample(range(len(targets)), min(2, len(targets))):
+                self.pending.append((i, index))
+        i, index = self.pending.pop()
+        group, targets = self._cached_writer(i)
+        return group, targets[index]
 
 
 def synthetic_pairs(samples, dataset, cfg, cap):
@@ -525,7 +603,65 @@ def cosine_lr(base, step, steps, warmup):
     return base * 0.5 * (1 + math.cos(math.pi * (step - warmup) / (steps - warmup)))
 
 
-def train(model, pairs, cfg, *, audit=None, on_log=None, pretrain_pairs=None, ema=None):
+def _atomic_save(data, path):
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save(data, tmp)
+    os.replace(tmp, path)
+
+
+def _weights(model, cfg, step, ema, classifier=None):
+    state = model.state_dict()
+    if classifier is not None:
+        # Inference always uses the real writer head, even during synthetic pretraining.
+        state["style_encoder.classifier.weight"] = classifier.weight.detach()
+    weights = dict(
+        state_dict=state,
+        tokens=model.vocab.tokens,
+        config=cfg,
+        steps=step,
+        split_hash=cfg["split_hash"],
+    )
+    if ema is not None:
+        weights["ema_state_dict"] = state | ema.shadow
+    return weights
+
+
+def _rng_state(source):
+    # Store NumPy's MT19937 array as plain integers for weights_only loading.
+    kind, keys, *rest = np.random.get_state()
+    state = dict(
+        python=random.getstate(),
+        numpy=(kind, keys.tolist(), *rest),
+        torch=torch.get_rng_state(),
+        pairs=source.state_dict(),
+    )
+    if torch.cuda.is_available():
+        state["cuda"] = torch.cuda.get_rng_state_all()
+    return state
+
+
+def _restore_rng(state, source):
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    torch.set_rng_state(state["torch"])
+    if "cuda" in state and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(state["cuda"])
+    source.load_state_dict(state["pairs"])
+
+
+def train(
+    model,
+    pairs,
+    cfg,
+    *,
+    audit=None,
+    on_log=None,
+    pretrain_pairs=None,
+    ema=None,
+    on_save=None,
+    resume=None,
+    checkpoint=None,
+):
     model.train()
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg["lr"], weight_decay=0.01)
     size = cfg["batch_size"]
@@ -544,33 +680,70 @@ def train(model, pairs, cfg, *, audit=None, on_log=None, pretrain_pairs=None, em
         elif cfg.get("amp_bf16", True):
             mps_dtype = torch.bfloat16
     prepare = model.prepare_cached_batch if cfg.get("cache_dir") else model.prepare_batch
-    started = timestamp(device)
-    step = 0
     train_indices = model.writer_indices
     classifier = model.style_encoder.classifier
+    head = None
+    if pre_steps and classifier is not None:
+        head = torch.nn.Linear(
+            classifier.in_features, cfg["pretrain_synthetic_writers"], bias=False
+        ).to(device)
+        optimizer.add_param_group({"params": head.parameters()})
+    step = 0
+    previous_time = 0.0
+    if resume is not None:
+        step = resume["step"]
+        previous_time = resume["train_time_s"]
+        optimizer.load_state_dict(resume["optimizer_state_dict"])
+        if ema is not None:
+            for name, value in ema.shadow.items():
+                value.copy_(resume["ema_state_dict"][name])
+        if head is not None and resume["phase_synthetic"]:
+            head.load_state_dict(resume["synthetic_head"])
+
+    def save_periodic(step, optimizer):
+        weights = _weights(model, cfg, step, ema, classifier if synthetic else None)
+        _atomic_save(weights, checkpoint / f"model_step_{step:06d}.pt")
+        now = timestamp(device)
+        state = dict(
+            **weights,
+            optimizer_state_dict=optimizer.state_dict(),
+            step=step,
+            phase_synthetic=synthetic,
+            phase_step=i,
+            phase_time_s=now - start,
+            train_time_s=now - started,
+            rng_state=_rng_state(source),
+        )
+        state.setdefault("ema_state_dict", None)
+        if synthetic and head is not None:
+            state.update(synthetic_head=head.state_dict(), writer_indices=model.writer_indices)
+        _atomic_save(state, checkpoint / "latest_resume.pt")
+
+    if on_save is None and checkpoint is not None:
+        on_save = save_periodic
+    save_every = cfg.get("save_every", 0)
+    started = timestamp(device) - previous_time
     with ThreadPoolExecutor(max_workers=1) as pool:
         for synthetic in (True, False):
-            if synthetic and not pre_steps:
+            if synthetic and (not pre_steps or (resume and not resume["phase_synthetic"])):
                 continue
+            i = resume["phase_step"] if resume else 0
             minutes = pre_minutes if synthetic else (total_minutes or 0) - pre_minutes
-            steps = pre_steps if synthetic else (limit - step if limit else None)
+            steps = pre_steps if synthetic else (limit - step + i if limit else None)
             phase = (
                 "synthetic" if synthetic else ("mixed" if cfg.get("extra_cache_dirs") else "brush")
             )
-            if pre_steps and classifier is not None:
+            if head is not None:
                 # Synthetic IDs have no correspondence to the real training writers.
                 model.writer_indices = {} if synthetic else train_indices
-                if synthetic:
-                    head = torch.nn.Linear(
-                        classifier.in_features, cfg["pretrain_synthetic_writers"], bias=False
-                    ).to(device)
-                    model.style_encoder.classifier = head
-                    optimizer.add_param_group({"params": head.parameters()})
-                else:
-                    model.style_encoder.classifier = classifier
+                model.style_encoder.classifier = head if synthetic else classifier
             source = pretrain_pairs if synthetic and pretrain_pairs is not None else pairs
-            start = timestamp(device)
-            i = 0
+            start = timestamp(device) - (resume["phase_time_s"] if resume else 0)
+            if resume is not None:
+                _restore_rng(resume["rng_state"], source)
+                if synthetic and head is not None:
+                    model.writer_indices = resume["writer_indices"]
+                resume = None
             while steps is None or i < steps:
                 elapsed = perf_counter() - start
                 if i and minutes and elapsed >= 60 * minutes:
@@ -644,6 +817,13 @@ def train(model, pairs, cfg, *, audit=None, on_log=None, pretrain_pairs=None, em
                         with ema.average_parameters() if ema is not None else nullcontext():
                             audit(step)
                     model.train()
+                if (
+                    on_save
+                    and save_every > 0
+                    and step % save_every == 0
+                    and (limit is None or step < limit)
+                ):
+                    on_save(step, optimizer)
     return step, timestamp(device) - started
 
 
@@ -843,15 +1023,14 @@ def main():
     output = root / "outputs" / exp_id
     checkpoint = root / "checkpoints" / exp_id
     ledger = root / "experiments/ledger.jsonl"
-    if (
-        output.exists()
-        or (not cfg["eval_only"] and checkpoint.exists())
-        or (
-            ledger.exists()
-            and any(
-                json.loads(line)["exp_id"] == exp_id for line in ledger.read_text().splitlines()
-            )
-        )
+    resume_path = cfg["resume_checkpoint"]
+    if resume_path == "auto":
+        latest = checkpoint / "latest_resume.pt"
+        resume_path = latest if latest.is_file() else None
+    resuming = bool(cfg["resume_checkpoint"])
+    if (not resuming and (output.exists() or (not cfg["eval_only"] and checkpoint.exists()))) or (
+        ledger.exists()
+        and any(json.loads(line)["exp_id"] == exp_id for line in ledger.read_text().splitlines())
     ):
         raise ValueError("experiment already exists, choose a new --exp-id")
     splits, lookup, manifests = load_frozen_dataset(cfg["data_dir"])
@@ -887,7 +1066,13 @@ def main():
             options["num_train_writers"] = cfg["model_args"]["num_train_writers"] = len(writer_ids)
     model = generator(vocab, **options).to(cfg["device"])
     model.writer_indices = {writer: i for i, writer in enumerate(writer_ids)}
-    if cfg.get("init_checkpoint"):
+    resume = None
+    if resume_path:
+        resume = torch.load(resume_path, map_location="cpu", weights_only=True)
+        load_initial_weights(model, cfg | {"allow_classifier_resize": False}, resume)
+        if "optimizer_state_dict" not in resume:
+            raise ValueError("resume requires a training checkpoint with optimizer state")
+    elif cfg.get("init_checkpoint"):
         load_initial_weights(model, cfg, saved)
         del saved
     print(
@@ -895,7 +1080,7 @@ def main():
         flush=True,
     )
     score_arm = partial(score, model, cache=dataset)
-    output.mkdir(parents=True)
+    output.mkdir(parents=True, exist_ok=resuming)
     snapshot = output / "config.yaml"
     snapshot.write_text(yaml.safe_dump(cfg, sort_keys=True))
 
@@ -913,24 +1098,20 @@ def main():
             pairs = CachedPairs(corpora, splits, cfg, model.max_target_len)
             if cfg["pretrain_synthetic_steps"] and cfg.get("max_steps", 2) > 1:
                 pretrain_pairs = synthetic_pairs(train_data, dataset, cfg, model.max_target_len)
-        checkpoint.mkdir(parents=True)
+        checkpoint.mkdir(parents=True, exist_ok=resuming)
         ema = EMA(model, cfg["ema_decay"]) if cfg["ema_decay"] else None
         steps, train_time = train(
-            model, pairs, cfg, audit=audit, pretrain_pairs=pretrain_pairs, ema=ema
+            model,
+            pairs,
+            cfg,
+            audit=audit,
+            pretrain_pairs=pretrain_pairs,
+            ema=ema,
+            resume=resume,
+            checkpoint=checkpoint,
         )
-        weights = dict(state_dict=model.state_dict())
-        if ema is not None:
-            weights["ema_state_dict"] = model.state_dict() | ema.shadow
-        torch.save(
-            dict(
-                **weights,
-                tokens=vocab.tokens,
-                config=cfg,
-                steps=steps,
-                split_hash=splits["split_hash"],
-            ),
-            checkpoint / "model.pt",
-        )
+        weights = _weights(model, cfg, steps, ema)
+        _atomic_save(weights, checkpoint / "model.pt")
         if ema is not None:
             model.load_state_dict(weights["ema_state_dict"])
     grid = output / "audit_grid.png"

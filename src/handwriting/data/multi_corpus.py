@@ -10,9 +10,66 @@ from ..schema import CanonicalStrokeSample, canonicalize_points
 from .cache import _write_cache
 from .derender_filter import smooth_savgol_strokes
 
+# Median y-up 5th and 95th percentiles in the BRUSH training partition.
+TYPOGRAPHIC_SPANS = {
+    (False, False): (0.026, 0.957),
+    (True, False): (-0.030, 1.096),
+    (False, True): (-0.392, 0.934),
+    (True, True): (-0.168, 1.144),
+}
+# Cursive IAM p02/p98 spans calibrated on IAM-train for flat dx/ch (~0.83-0.91, matching BRUSH w_bar=0.87).
+IAM_TYPOGRAPHIC_SPANS = {
+    (False, False): (0.0, 0.96),
+    (True, False): (0.0, 1.45),
+    (False, True): (-0.65, 0.96),
+    (True, True): (-0.65, 1.45),
+}
+ASCENDERS = frozenset("bdfhkltABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+DESCENDERS = frozenset("gjpqy,;")
+
+
+def canonicalize_word_typographic(
+    xy, lifts, text, *, widths=None, y_down=True, spans=None, percentiles=(5, 95)
+) -> tuple[np.ndarray, dict]:
+    """Recover a tight word crop's baseline and scale from its letter shapes."""
+    if " " in text.strip() or len(xy) < 5:
+        return canonicalize_points(xy, lifts, widths, y_down)
+    xy = np.asarray(xy, dtype=np.float64)
+    sign = -1 if y_down else 1
+    y = sign * xy[:, 1]
+    lo_raw, hi_raw = np.percentile(y, percentiles)
+    if hi_raw - lo_raw < 1e-6:
+        return canonicalize_points(xy, lifts, widths, y_down)
+    key = (not ASCENDERS.isdisjoint(text), not DESCENDERS.isdisjoint(text))
+    lo_tgt, hi_tgt = (spans or TYPOGRAPHIC_SPANS)[key]
+    scale = float((hi_tgt - lo_tgt) / (hi_raw - lo_raw))
+    widths = np.zeros(len(xy)) if widths is None else np.asarray(widths, dtype=float)
+    x0 = float(xy[0, 0])
+    points = np.column_stack(
+        ((xy[:, 0] - x0) * scale, (y - lo_raw) * scale + lo_tgt, widths * scale, lifts)
+    ).astype(np.float32)
+    points[-1, 3] = 1
+    return points, dict(
+        baseline_y=float(sign * (lo_raw - lo_tgt / scale)),
+        x_height=1 / scale,
+        raw_scale=scale,
+        origin_x=x0,
+        y_down=bool(y_down),
+        nib_width_px=float(np.median(widths)),
+        typographic_key=key,
+    )
+
 
 def ink_strokes_to_sample(
-    strokes, text, writer_id, sample_id, *, source="inksight"
+    strokes,
+    text,
+    writer_id,
+    sample_id,
+    *,
+    source="inksight",
+    typographic_norm: bool = False,
+    spans=None,
+    percentiles=(5, 95),
 ) -> CanonicalStrokeSample | None:
     paths = [np.asarray(path, dtype=np.float32) for path in strokes if len(path)]
     n = sum(map(len, paths))
@@ -23,7 +80,12 @@ def ink_strokes_to_sample(
     ink = smooth_savgol_strokes(
         np.column_stack((np.concatenate(paths), lifts)), window=5, polyorder=2
     )
-    points, meta = canonicalize_points(ink[:, :2], lifts, y_down=True)
+    if typographic_norm:
+        points, meta = canonicalize_word_typographic(
+            ink[:, :2], lifts, text, spans=spans, percentiles=percentiles
+        )
+    else:
+        points, meta = canonicalize_points(ink[:, :2], lifts, y_down=True)
     return CanonicalStrokeSample(
         str(writer_id), str(sample_id), text, points, source=source, meta=meta
     )

@@ -16,10 +16,12 @@ from test_models import ROOT, SMALL, _fixture_files
 
 import modal_runner
 import run_experiment as runner
+from synthesize_from_sample import load_generator
 from handwriting.data.brush import load_frozen_dataset
 from handwriting.data.cache import CachedStroke, CachedStrokeDataset, build_cache, derender_noise
 from handwriting.data.multi_corpus import (
     build_extra_cache,
+    canonicalize_word_typographic,
     ink_strokes_to_sample,
     stitch_line_samples,
 )
@@ -27,6 +29,7 @@ from handwriting.data.synthetic import SyntheticWriterGenerator
 from handwriting.model import LoRALinear, StrokeFlowIC, adapt_writer_lora
 from handwriting.model.lora_tta import _velocity_anchors
 from handwriting.repr.abs_coords import ChannelStats
+from handwriting.schema import canonicalize_points
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -69,6 +72,44 @@ def test_cached_noise(channels):
     np.testing.assert_array_equal(split.geom[:, :2], geom[:, :2])
     np.testing.assert_array_equal(sample.geom, geom)
     np.testing.assert_array_equal(sample.pen, pen)
+
+
+def test_reference_noise_preserves_clean_targets(tmp_path):
+    splits = {"train": ["b"]}
+    build_cache(words("b"), splits, tmp_path, "r2_abs")
+    ds = CachedStrokeDataset(tmp_path, splits=splits)
+    cfg = dict(seed=9, batch_size=3, derender_noise_target_prob=0.0)
+    clean = runner.CachedPairs(ds, splits, cfg, 128)
+    noisy = runner.CachedPairs(ds, splits, dict(cfg, derender_noise_prob=1.0), 128)
+    for _ in range(8):
+        refs, target = clean.draw(False, 0)
+        changed, actual = noisy.draw(False, 0)
+        assert not np.array_equal(refs[0].geom, changed[0].geom)
+        assert actual.sample_id == target.sample_id
+        np.testing.assert_array_equal(actual.geom, target.geom)
+        np.testing.assert_array_equal(actual.pen, target.pen)
+
+
+def test_typographic_crops():
+    xy = np.column_stack((np.arange(21), np.arange(20, -1, -1)))
+    lifts = np.zeros(len(xy))
+    for text, expected in [
+        ("the", (-0.030, 1.096)),
+        ("use", (0.026, 0.957)),
+        ("you", (-0.392, 0.934)),
+    ]:
+        ink, meta = canonicalize_word_typographic(xy, lifts, text)
+        np.testing.assert_allclose(np.percentile(ink[:, 1], [5, 95]), expected)
+        np.testing.assert_allclose(
+            meta["baseline_y"] - ink[:, 1] * meta["x_height"], xy[:, 1], atol=2e-6
+        )
+        assert ink[-1, 3] == 1 and ink.dtype == np.float32
+    ink, meta = canonicalize_word_typographic(xy, lifts, "the dog")
+    original, info = canonicalize_points(xy, lifts)
+    np.testing.assert_array_equal(ink, original)
+    assert meta == info
+    sample = ink_strokes_to_sample([xy], "you", "w", "1", typographic_norm=True)
+    assert sample.meta["typographic_key"] == (False, True)
 
 
 def test_pixel_ink_and_stitch():
@@ -151,14 +192,52 @@ def test_multi_corpus_and_curriculum(tmp_path):
         CachedStrokeDataset(extra)
 
 
-def small_model(writers=0):
+def small_model(writers=0, **options):
     return StrokeFlowIC(
         stats=stats(),
         representation="r2_abs",
         static_reference=True,
         num_train_writers=writers,
+        **options,
         **SMALL,
     )
+
+
+def test_contextual_space_track():
+    def track(model, text):
+        batch = model.prompt([words()], [text])
+        batch.target = torch.zeros(1, 6, 7)
+        batch.full_lengths = torch.tensor([[6]])
+        batch.durations = torch.ones_like(batch.text).float()
+        return model.target_track(batch, torch.zeros(1, 32))[0]
+
+    legacy = small_model(text_encoder_layers=0)
+    assert not any(k.startswith(("text_encoder.", "boundary_embed.")) for k in legacy.state_dict())
+    torch.testing.assert_close(track(legacy, "are the"), track(legacy, "arethe"))
+    model = small_model(text_encoder_layers=2, word_boundary_embed=True)
+    spaced, joined = track(model, "are the"), track(model, "arethe")
+    torch.testing.assert_close(spaced[..., -2:], joined[..., -2:])
+    assert not torch.allclose(spaced[..., :-2], joined[..., :-2])
+
+
+def test_sample_many_separate_style_pool(monkeypatch):
+    model = small_model().eval()
+    pool = words() * 6
+    refs = pool[:1]
+    prefix = model.prompt([refs], ["hi"])
+    full = model.prompt([pool], ["hi"])
+    assert full.full_ref.size(1) > model.max_ref_len
+    style, moments, _ = model.style_encoder(full.full_ref, full.full_ref_mask)
+    local = model.style_encoder(prefix.ref, prefix.ref_mask)[2]
+    sample_tokens = model._sample_tokens
+
+    def check(batch, reference, **options):
+        torch.testing.assert_close(batch.ref, prefix.ref)
+        torch.testing.assert_close(reference, (style, moments, local))
+        return sample_tokens(batch, reference, **options)
+
+    monkeypatch.setattr(model, "_sample_tokens", check)
+    assert model.sample_many(refs, ["hi"], style_refs=pool, nfe=1)[0].text == "hi"
 
 
 def test_anchored_velocity_and_module_restoration():
@@ -245,7 +324,8 @@ def test_main_config_optimizer_step():
     assert not torch.equal(before, model.velocity.weight)
 
 
-def test_multi_corpus_runner(tmp_path, monkeypatch):
+@pytest.fixture
+def mixed_run(tmp_path, monkeypatch):
     splits = _fixture_files(tmp_path)
     _, lookup, _ = load_frozen_dataset(tmp_path / "fixture")
     primary = tmp_path / "primary"
@@ -277,13 +357,39 @@ def test_multi_corpus_runner(tmp_path, monkeypatch):
         "argv",
         ["run", "--device", "cpu", "--config", "run.yaml", "--eval-nfe", "1", "--no-ledger"],
     )
+    return cfg, splits, Path("checkpoints/v3_stage3_1_gate")
+
+
+def test_multi_corpus_runner(mixed_run):
+    _, splits, checkpoint = mixed_run
     runner.main()
-    saved = torch.load(
-        "checkpoints/v3_stage3_1_gate/model.pt", map_location="cpu", weights_only=True
-    )
+    saved = torch.load(checkpoint / "model.pt", map_location="cpu", weights_only=True)
     assert saved["config"]["train_writer_ids"] == splits["train"] + ["iam_1"]
     assert saved["config"]["model_args"]["num_train_writers"] == 3
     assert saved["state_dict"]["style_encoder.classifier.weight"].size(0) == 3
+
+
+@pytest.mark.parametrize("synthetic", [False, True])
+def test_periodic_checkpoint_and_resume(mixed_run, synthetic, monkeypatch):
+    cfg, _, checkpoint = mixed_run
+    cfg.update(save_every=1, max_steps=2, warmup_steps=0, pretrain_synthetic_steps=int(synthetic))
+    Path("run.yaml").write_text(yaml.safe_dump(cfg))
+    runner.main()
+    initial = torch.load(checkpoint / "model.pt", weights_only=True)
+    path = checkpoint / "model_step_000001.pt"
+    periodic = torch.load(path, weights_only=True)
+    assert periodic.keys() == initial.keys() and periodic["steps"] == 1
+    load_generator(path, "cpu")
+    assert not (checkpoint / "model_step_000002.pt").exists()
+    resume = torch.load(checkpoint / "latest_resume.pt", weights_only=True)
+    assert resume["step"] == 1 and resume["phase_synthetic"] is synthetic
+    assert resume["optimizer_state_dict"]["state"] and resume["train_time_s"] > 0
+    monkeypatch.setattr(sys, "argv", [*sys.argv, "--resume-checkpoint", "auto"])
+    runner.main()
+    resumed = torch.load(checkpoint / "model.pt", weights_only=True)
+    assert resumed["steps"] == 2
+    for key in ("state_dict", "ema_state_dict"):
+        torch.testing.assert_close(resumed[key], initial[key], rtol=0, atol=0)
 
 
 @pytest.mark.usefixtures("offline_modal")
@@ -299,7 +405,7 @@ def test_modal_paths_and_dynamic_head(monkeypatch):
         cfg.update(split_hash=modal_runner.split_hash(), train_writer_ids=["b", "iam_1"])
         cfg["model_args"]["num_train_writers"] = 2
         output = Path(cfg["output_root"]) / "outputs" / cfg["exp_id"]
-        output.mkdir(parents=True)
+        output.mkdir(parents=True, exist_ok=cfg["resume_checkpoint"] == "auto")
         (output / "config.yaml").write_text(yaml.safe_dump(cfg))
         (output / "metrics.json").write_text(json.dumps(dict.fromkeys(modal_runner.COLUMNS, 0.5)))
         Image.new("RGB", (2, 2)).save(output / "audit_grid.png")
@@ -307,7 +413,17 @@ def test_modal_paths_and_dynamic_head(monkeypatch):
     def starmap(jobs, **kwargs):
         return [worker(*job) for job in jobs]
 
+    def with_options(*, gpu):
+        assert gpu == "A100"
+        return SimpleNamespace(starmap=starmap)
+
     monkeypatch.setattr(modal_runner, "subprocess", SimpleNamespace(run=fake_train))
-    monkeypatch.setattr(modal_runner, "run_experiment_remote", SimpleNamespace(starmap=starmap))
-    modal_runner.main(configs="configs/v3_main_45m.yaml", skip_sync=True, append_ledger=False)
-    assert Path("outputs/v3_main_45m/config.yaml").exists()
+    remote = SimpleNamespace(starmap=starmap, with_options=with_options)
+    monkeypatch.setattr(modal_runner, "run_experiment_remote", remote)
+    args = dict(configs="configs/v3_main_45m.yaml", skip_sync=True, append_ledger=False)
+    modal_runner.main(**args)
+    snapshot = Path("outputs/v3_main_45m/config.yaml")
+    assert yaml.safe_load(snapshot.read_text())["save_every"] == 5000
+    modal_runner.main(**args, resume=True, save_every=123, gpu="A100")
+    cfg = yaml.safe_load(snapshot.read_text())
+    assert cfg["save_every"] == 123 and cfg["resume_checkpoint"] == "auto"

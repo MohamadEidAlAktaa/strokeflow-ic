@@ -274,7 +274,7 @@ def eval_checkpoint_on_iam_val(
                         chosen = [pool[i] for i in sel] if sel else pool[:max_refs]
                         ref_counts.append(len(chosen))
                         with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-                            gs = model.sample_many(chosen, [gt], **sampling)[0]
+                            gs = model.sample_many(chosen, [gt], style_refs=pool, **sampling)[0]
                         im = Image.fromarray(render_amr(gs.geometry, prof, height=64, pad=2, supersample=4, seed=ti))
                         im.save(wdir / f"t_{ti}.png")
                         g_imgs.append(im)
@@ -287,7 +287,7 @@ def eval_checkpoint_on_iam_val(
                             sel = select_char_rag_refs(pool, lt, max_tokens=max_ref_len, max_refs=max_refs, token_len_fn=lambda s: len(s.pen), allow_overflow=True)
                             chosen = [pool[i] for i in sel] if sel else pool[:max_refs]
                             with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-                                gs = model.sample_many(chosen, [lt], **sampling)[0]
+                                gs = model.sample_many(chosen, [lt], style_refs=pool, **sampling)[0]
                             im = Image.fromarray(render_amr(gs.geometry, prof, height=64, pad=4, supersample=4, seed=10000 + w * 100 + li))
                             gl_imgs.append(im)
                             gl_gts.append(lt)

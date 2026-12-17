@@ -5,7 +5,9 @@ model_args:
   depth: 12
   heads: 8
   max_ref_len: 1024
-  max_seq_len: 1280
+  max_seq_len: 1536
+  text_encoder_layers: 2
+  word_boundary_embed: true
   static_reference: true
   prefix_lm_mask: false
   boundary_jitter: 0.08
@@ -18,7 +20,14 @@ ema_decay: 0.999
 pretrain_synthetic_steps: 2000
 train_k_min: 1
 train_k_max: 15
-derender_noise_prob: 0.35
+derender_noise_prob: 0.25
+derender_noise_target_prob: 0.0
+derender_noise_jitter_std: 0.008
+derender_noise_split_prob: 0.03
+corpus_weights: [2.0, 1.0]
+save_every: 5000
+audit_every: 2500
+cfg_sweep: []
 auto_num_train_writers: true
 extra_cache_dirs: [data/processed/cache/iam_r2_abs]
 sampling:

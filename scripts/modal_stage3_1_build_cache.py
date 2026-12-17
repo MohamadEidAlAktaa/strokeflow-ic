@@ -98,16 +98,28 @@ def _filter_worker_fork(row):
 
 
 @app.function(image=torch_image, gpu="L40S", cpu=8, memory=24576, volumes={"/vol": vol}, timeout=1800)
-def build_iam_r2_cache(n_shards: int = 16, min_words_per_writer: int = 20) -> tuple[dict, bytes]:
-    from concurrent.futures import ProcessPoolExecutor
+def build_iam_r2_cache(
+    n_shards: int = 16,
+    min_words_per_writer: int = 20,
+    typographic_norm: bool = True,
+    space_gap: float = 1.05,
+    max_chars: int = 44,
+    max_train_trocr_cer: float = 0.40,
+) -> tuple[dict, bytes]:
+    import editdistance
     import matplotlib.pyplot as plt
     import numpy as np
     import torch
     from PIL import Image
+    from transformers import TrOCRProcessor, VisionEncoderDecoderModel
 
     from handwriting.data.cache import CachedStrokeDataset
-    from handwriting.data.derender_filter import check_derender_quality
-    from handwriting.data.multi_corpus import build_extra_cache, ink_strokes_to_sample, stitch_line_samples
+    from handwriting.data.multi_corpus import (
+        IAM_TYPOGRAPHIC_SPANS,
+        build_extra_cache,
+        ink_strokes_to_sample,
+        stitch_line_samples,
+    )
     from handwriting.eval.online_htr import CharVocab, OnlineCTCHTR
     from handwriting.eval.renderer import render_neutral
     from handwriting.model.conditioning import align_reference
@@ -197,7 +209,16 @@ def build_iam_r2_cache(n_shards: int = 16, min_words_per_writer: int = 20) -> tu
         split = "val" if wid_int in val_set else "train"
         wid_str = f"iam_{wid_int:03d}"
         text = str(row["text"]).strip()
-        samp = ink_strokes_to_sample(row["strokes"], text, wid_str, f"iam_w_{row['idx']}", source="inksight_iam")
+        samp = ink_strokes_to_sample(
+            row["strokes"],
+            text,
+            wid_str,
+            f"iam_w_{row['idx']}",
+            source="inksight_iam",
+            typographic_norm=typographic_norm,
+            spans=IAM_TYPOGRAPHIC_SPANS if typographic_norm else None,
+            percentiles=(2, 98),
+        )
         if samp is None or len(samp.points) < 2:
             counts["drop_canon"] += 1
             continue
@@ -211,6 +232,44 @@ def build_iam_r2_cache(n_shards: int = 16, min_words_per_writer: int = 20) -> tu
         kept_words_by_writer[wid_int].append(samp)
         counts["pass_geom"] += 1
         len_stats[lbin]["pass"] += 1
+
+    # 3b. Optional TrOCR legibility filter on TRAIN words ONLY (never cherry-pick val eval targets!).
+    if max_train_trocr_cer is not None and max_train_trocr_cer < 1.0:
+        t_ocr = time.perf_counter()
+        proc = TrOCRProcessor.from_pretrained("microsoft/trocr-base-handwritten")
+        trocr = VisionEncoderDecoderModel.from_pretrained("microsoft/trocr-base-handwritten").to("cuda", dtype=torch.float16).eval()
+        train_candidates = []
+        for wid_int in sorted(kept_words_by_writer):
+            if wid_int not in val_set:
+                train_candidates.extend(kept_words_by_writer[wid_int])
+        kept_ids = set()
+        cer_vals = []
+        bs = 128
+        for i in range(0, len(train_candidates), bs):
+            chunk = train_candidates[i : i + bs]
+            imgs = [Image.fromarray(render_neutral(s.geometry, height=64, line_width=2.0, pad=6)).convert("RGB") for s in chunk]
+            px = proc(images=imgs, return_tensors="pt").pixel_values.to("cuda", dtype=torch.float16)
+            with torch.no_grad():
+                ids = trocr.generate(px, max_new_tokens=20, num_beams=1, use_cache=True)
+            for s, pr in zip(chunk, proc.batch_decode(ids, skip_special_tokens=True)):
+                gt_c = s.text.strip().strip(" .,;:'\"")
+                pr_c = pr.strip().strip(" .,;:'\"")
+                cer = editdistance.eval(pr_c, gt_c) / max(1, len(gt_c)) if gt_c else 0.0
+                cer_vals.append(cer)
+                if cer <= max_train_trocr_cer or len(gt_c) <= 1:
+                    kept_ids.add(s.sample_id)
+                else:
+                    counts["drop_train_trocr"] += 1
+        for wid_int in list(kept_words_by_writer):
+            if wid_int not in val_set:
+                kept_words_by_writer[wid_int] = [s for s in kept_words_by_writer[wid_int] if s.sample_id in kept_ids]
+        del trocr, proc
+        torch.cuda.empty_cache()
+        print(
+            f"TrOCR train filter (<= {max_train_trocr_cer}): kept {len(kept_ids)}/{len(train_candidates)} "
+            f"({100*len(kept_ids)/max(1,len(train_candidates)):.1f}%), mean_cer={np.mean(cer_vals):.3f}, dt={time.perf_counter()-t_ocr:.1f}s",
+            flush=True,
+        )
 
     # Keep only writers with >= min_words_per_writer passing words
     surviving_train_w, surviving_val_w = [], []
@@ -268,7 +327,7 @@ def build_iam_r2_cache(n_shards: int = 16, min_words_per_writer: int = 20) -> tu
                 cur = [w]
         runs.append(cur)
         for run in runs:
-            phrases = stitch_line_samples(run, space_gap=0.85, max_chars=36)
+            phrases = stitch_line_samples(run, space_gap=space_gap, max_chars=max_chars)
             for ph in phrases:
                 if ph.meta.get("split") == "val":
                     stitched_val.append(ph)
@@ -345,6 +404,10 @@ def build_iam_r2_cache(n_shards: int = 16, min_words_per_writer: int = 20) -> tu
 
     summary = {
         "counts": dict(counts),
+        "typographic_norm": typographic_norm,
+        "space_gap": space_gap,
+        "max_chars": max_chars,
+        "max_train_trocr_cer": max_train_trocr_cer,
         "len_stats": {k: dict(v) for k, v in len_stats.items()},
         "strict_yield_at_3px": round(counts["pass_strict_3px"] / max(1, counts["total"]), 4),
         "deployable_geom_yield": round(counts["pass_geom"] / max(1, counts["total"]), 4),
