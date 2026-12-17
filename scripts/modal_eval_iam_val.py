@@ -443,6 +443,7 @@ def main(
     lora_targets: str = "ref_kv,proj",
     cfg_text: float = 2.0,
     cfg_style: float = 2.5,
+    max_refs: int = 0,
     n_writers: int = 34,
 ):
     k_list = [int(x) for x in ks.split(",") if x.strip()]
@@ -463,6 +464,7 @@ def main(
                 lora_targets=l_targets,
                 cfg_text=cfg_text,
                 cfg_style=cfg_style,
+                max_refs_override=(max_refs if max_refs > 0 else None),
                 n_writers_limit=n_writers,
             ),
         )
