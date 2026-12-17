@@ -1,0 +1,354 @@
+"""Stage 3.1a: Filter 16 InkSight IAM shards, CTC-align, stitch contiguous lines, verify disjointness, and build iam_r2_abs cache."""
+
+from __future__ import annotations
+
+import json
+import random
+import shutil
+import time
+import zipfile
+from collections import defaultdict
+from io import BytesIO
+from pathlib import Path
+
+import modal
+
+ROOT = Path(__file__).resolve().parents[1] if modal.is_local() else Path("/app")
+VOL = Path("/vol")
+
+app = modal.App("handwriting-stage3-1-build-cache")
+vol = modal.Volume.from_name("handwriting-research-vol", create_if_missing=True)
+
+# Reuse exact cached PyTorch image
+torch_image = (
+    modal.Image.debian_slim(python_version="3.11")
+    .apt_install("git", "curl", "libgl1", "libglib2.0-0")
+    .pip_install(
+        "torch==2.5.1",
+        "torchvision==0.20.1",
+        "huggingface_hub",
+        "pillow",
+        "numpy",
+        "scipy",
+        "scikit-image",
+        "scikit-learn",
+        "tqdm",
+        "transformers>=4.44,<4.50",
+        "diffusers>=0.30,<0.33",
+        "timm",
+        "einops",
+        "accelerate",
+        "sentencepiece",
+        "torchmetrics",
+        "editdistance",
+        "pandas",
+        "matplotlib",
+        "msgpack",
+        "opencv-python-headless",
+        "tiktoken",
+        "protobuf",
+        "gdown",
+    )
+    .run_commands(
+        "git clone --depth 1 https://github.com/koninik/DiffusionPen.git /opt/DiffusionPen",
+        "git clone --depth 1 https://github.com/aimagelab/HWD.git /opt/HWD && pip install --no-deps /opt/HWD",
+    )
+    .pip_install("six", "gudhi", "lpips")
+    .run_commands('python -c \'from hwd.datasets import FolderDataset; from hwd.scores import HWDScore, CERScore, BFIDScore; print("HWD OK")\'')
+    .pip_install("pymupdf", "svgwrite", "pyyaml")
+    .pip_install("omegaconf")
+    .env(
+        {
+            "HF_HOME": "/vol/cache/hf",
+            "TORCH_HOME": "/vol/cache/torch",
+            "PYTHONPATH": "/app/src:/app/scripts",
+            "MPLBACKEND": "Agg",
+        }
+    )
+    .add_local_dir(ROOT / "src", "/app/src", ignore=["**/__pycache__/**"])
+    .add_local_dir(ROOT / "scripts", "/app/scripts", ignore=["**/__pycache__/**"])
+)
+
+
+@app.function(image=torch_image, gpu="L40S", cpu=8, memory=24576, volumes={"/vol": vol}, timeout=1800)
+def build_iam_r2_cache(n_shards: int = 16, min_words_per_writer: int = 20) -> tuple[dict, bytes]:
+    from concurrent.futures import ProcessPoolExecutor
+    import matplotlib.pyplot as plt
+    import numpy as np
+    import torch
+    from PIL import Image
+
+    from handwriting.data.cache import CachedStrokeDataset
+    from handwriting.data.derender_filter import check_derender_quality
+    from handwriting.data.multi_corpus import build_extra_cache, ink_strokes_to_sample, stitch_line_samples
+    from handwriting.eval.online_htr import CharVocab, OnlineCTCHTR
+    from handwriting.eval.renderer import render_neutral
+    from handwriting.model.conditioning import align_reference
+
+    t0 = time.perf_counter()
+    vol.reload()
+    sdir = VOL / "data" / "iam" / "stage3_1_iam"
+    manifest = json.loads((sdir / "manifest.json").read_text())
+
+    # 1. Load AMR calibration writers (keep strictly OUT of IAM-val!) and verify disjointness vs IAM-test
+    cal_path = VOL / "data" / "iam" / "amr_gate" / "manifest.json"
+    cal_writers = set(json.loads(cal_path.read_text())["writers"]) if cal_path.exists() else set()
+    test_data = torch.load("/vol/data/iam/test_word_IAM.pt", map_location="cpu", weights_only=False)
+    # Note: DiffusionPen uses separate 0..338 train writer IDs and 0..160 test writer IDs, so verify by form/stem prefix!
+    test_forms = {Path(str(x[3])).stem.split("-")[0] + "-" + Path(str(x[3])).stem.split("-")[1] for x in test_data}
+    del test_data
+    item_forms = {it["stem"].split("-")[0] + "-" + it["stem"].split("-")[1] for it in manifest["items"]}
+    overlap_forms = sorted(test_forms & item_forms)
+    assert not overlap_forms, f"LEAKAGE: {len(overlap_forms)} IAM forms overlap test_word_IAM.pt! {overlap_forms[:5]}"
+    print(f"Verified 0 overlapping IAM forms vs test_word_IAM.pt ({len(item_forms)} vs {len(test_forms)})", flush=True)
+
+    # Reassign any calibration writer out of val -> train (zero eval contamination)
+    raw_val = set(manifest["val_writers"])
+    moved_cal = sorted(raw_val & cal_writers)
+    val_writers = sorted(raw_val - cal_writers)
+    train_writers = sorted(set(manifest["train_writers"]) | set(moved_cal))
+    assert not (set(train_writers) & set(val_writers))
+    val_set = set(val_writers)
+    print(f"Split: {len(train_writers)} IAM-train, {len(val_writers)} IAM-val (moved {len(moved_cal)} AMR-cal writers to train)", flush=True)
+
+    # 2. Load all 16 InkSight shards
+    rows = []
+    for i in range(n_shards):
+        p = sdir / "shards" / f"shard_{i:02d}_of_{n_shards:02d}.jsonl"
+        assert p.exists(), f"Missing shard {p}"
+        with p.open("r", encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    rows.append(json.loads(line))
+    print(f"Loaded {len(rows)} derendered IAM word rows across {n_shards} shards", flush=True)
+
+    # Extract JPEGs to /tmp SSD for fast geometry filtering
+    local_jpg = Path("/tmp/iam_s31_jpgs")
+    if local_jpg.exists():
+        shutil.rmtree(local_jpg)
+    with zipfile.ZipFile(sdir / "words_jpegs.zip") as zf:
+        zf.extractall(local_jpg)
+
+    # Load frozen BRUSH vocab & channel stats
+    saved_htr = torch.load("/vol/checkpoints/eval/htr.pt", map_location="cpu", weights_only=True)
+    vocab = CharVocab(saved_htr["tokens"][2:])
+    vocab_set = set(vocab.ids.keys())
+    htr = OnlineCTCHTR(vocab)
+    htr.load_state_dict(saved_htr["state_dict"])
+    htr.to("cuda").eval()
+    brush_cache = CachedStrokeDataset("/vol/data/processed/cache/r2_abs")
+    ref_stats = brush_cache.stats
+    print(f"BRUSH r2_abs stats: w_bar={ref_stats.w_bar:.4f}, vocab={len(vocab_set)}", flush=True)
+
+    # 3. Filter: stall outlier + OOV check + geometry gate (both strict 2-px and nib-tolerant 3-px / cov>=0.75)
+    # Note: pilot showed visually perfect thick-nib IAM words (e.g. 'or', 'should') had cov=0.63-0.85 at 2px with prec=1.00!
+    counts = defaultdict(int)
+    len_stats = defaultdict(lambda: {"total": 0, "pass": 0})
+    kept_words_by_writer = defaultdict(list)
+
+    for row in rows:
+        counts["total"] += 1
+        text = str(row["text"]).strip()
+        if not text or any(c not in vocab_set for c in text):
+            counts["drop_oov_or_empty"] += 1
+            continue
+        lbin = "len_le_4" if len(text) <= 4 else ("len_5_to_8" if len(text) <= 8 else "len_ge_9")
+        len_stats[lbin]["total"] += 1
+        strokes = row["strokes"]
+        n_pts = sum(len(s) for s in strokes)
+        if n_pts == 0 or (n_pts >= 480 and n_pts / max(1, len(text)) > 50):
+            counts["drop_stall_or_empty"] += 1
+            continue
+
+        img_path = local_jpg / f"{row['idx']}.jpg"
+        arr = np.asarray(Image.open(img_path).convert("RGB"))
+        pts_px = np.vstack(
+            [np.hstack([np.asarray(s, np.float32), np.r_[np.zeros(len(s) - 1), 1.0][:, None].astype(np.float32)]) for s in strokes if s]
+        )
+        # Strict 2px count (audit telemetry)
+        q_strict = check_derender_quality(arr, pts_px, text, radius_px=2.0)
+        if q_strict["passed"]:
+            counts["pass_strict_2px"] += 1
+        # Deployable geometry gate accounting for thick IAM scans (radius=3.5px, cov>=0.75, prec>=0.90, lr in [0.7, 1.5], spc<=3.0)
+        q_tol = check_derender_quality(
+            arr, pts_px, text, min_coverage=0.75, min_precision=0.90, length_ratio_bounds=(0.7, 1.5), max_strokes_per_char=3.0, radius_px=3.5
+        )
+        if not q_tol["passed"]:
+            counts["drop_geom"] += 1
+            continue
+
+        wid_int = int(row["writer_id"])
+        split = "val" if wid_int in val_set else "train"
+        wid_str = f"iam_{wid_int:03d}"
+        samp = ink_strokes_to_sample(strokes, text, wid_str, f"iam_w_{row['idx']}", source="inksight_iam")
+        if samp is None or len(samp.points) < 2:
+            counts["drop_canon"] += 1
+            continue
+        samp.meta.update(
+            split=split,
+            line_id=row["line_id"],
+            word_pos=int(row["word_pos"]),
+            iam_idx=int(row["idx"]),
+            writer_int=wid_int,
+        )
+        kept_words_by_writer[wid_int].append(samp)
+        counts["pass_geom"] += 1
+        len_stats[lbin]["pass"] += 1
+
+    # Keep only writers with >= min_words_per_writer passing words
+    surviving_train_w, surviving_val_w = [], []
+    all_words = []
+    for wid_int, ws in sorted(kept_words_by_writer.items()):
+        if len(ws) < min_words_per_writer:
+            counts["drop_sparse_writer"] += 1
+            continue
+        if wid_int in val_set:
+            surviving_val_w.append(wid_int)
+        else:
+            surviving_train_w.append(wid_int)
+        all_words.extend(ws)
+    print(
+        f"Filtered: {counts['pass_geom']}/{counts['total']} ({100*counts['pass_geom']/max(1,counts['total']):.1f}%) "
+        f"[strict 2px: {counts['pass_strict_2px']} ({100*counts['pass_strict_2px']/max(1,counts['total']):.1f}%)], "
+        f"writers: {len(surviving_train_w)} train / {len(surviving_val_w)} val",
+        flush=True,
+    )
+
+    # 4. Run CTC Viterbi forced alignment on every surviving word (on GPU!)
+    t_align = time.perf_counter()
+    aligned_words = []
+    aligned_ok = 0
+    for i, samp in enumerate(all_words):
+        al = align_reference(samp, htr, confidence=0.0)
+        if al.char_ids is not None:
+            aligned_ok += 1
+            aligned_words.append(al)
+        else:
+            # Uniform fallback alignment if a 2-char trace couldn't CTC-align
+            counts["drop_align_fail"] += 1
+        if (i + 1) % 5000 == 0 or i + 1 == len(all_words):
+            print(f"  CTC aligned {i+1}/{len(all_words)} (ok={aligned_ok}, dt={time.perf_counter()-t_align:.1f}s)", flush=True)
+
+    # 5. Stitch contiguous words per (writer, line_id) into multi-word phrases (for BOTH train & val lines!)
+    by_wl = defaultdict(list)
+    for samp in aligned_words:
+        by_wl[(samp.writer_id, samp.meta["line_id"])].append(samp)
+    stitched_train = []
+    stitched_val = []
+    for (wid_str, lid), ws in sorted(by_wl.items()):
+        # Only stitch truly contiguous word_pos runs!
+        ws_sorted = sorted(ws, key=lambda x: int(x.meta["word_pos"]))
+        runs = []
+        cur = [ws_sorted[0]]
+        for w in ws_sorted[1:]:
+            if int(w.meta["word_pos"]) == int(cur[-1].meta["word_pos"]) + 1:
+                cur.append(w)
+            else:
+                runs.append(cur)
+                cur = [w]
+        runs.append(cur)
+        for run in runs:
+            phrases = stitch_line_samples(run, space_gap=0.85, max_chars=36)
+            for ph in phrases:
+                if ph.meta.get("split") == "val":
+                    stitched_val.append(ph)
+                else:
+                    stitched_train.append(ph)
+    train_words = [w for w in aligned_words if w.meta.get("split") == "train"]
+    val_words = [w for w in aligned_words if w.meta.get("split") == "val"]
+    print(f"Aligned train: {len(train_words)} words + {len(stitched_train)} stitched lines | val: {len(val_words)} words + {len(stitched_val)} stitched lines", flush=True)
+
+    # 6. Build /vol/data/processed/cache/iam_r2_abs (single words + stitched lines, using BRUSH stats!)
+    # Note: keep only training samples (and val words cleanly tagged 'val') in iam_r2_abs
+    cache_dir = VOL / "data" / "processed" / "cache" / "iam_r2_abs"
+    if cache_dir.exists():
+        shutil.rmtree(cache_dir)
+    t_cache = time.perf_counter()
+    # Filter very short words (len==1 non-alnum already dropped); pack train words + stitched train lines!
+    # Also pack val words + stitched val lines so build_extra_cache preserves partitions (CachedPairs only loads train writers!)
+    all_for_cache = train_words + stitched_train + val_words + stitched_val
+    build_extra_cache(all_for_cache, cache_dir, reference_stats=ref_stats, eps=0.02, step=0.10, workers=6)
+    print(f"Built {cache_dir} with {len(all_for_cache)} samples in {time.perf_counter()-t_cache:.1f}s", flush=True)
+
+    # 7. Save IAM-val line-disjoint K-shot manifest (for Stage 3.1/3.2 evaluation without touching test_word_IAM.pt!)
+    rng = random.Random(123)
+    val_manifest = []
+    val_words_by_w = defaultdict(list)
+    val_lines_by_w = defaultdict(list)
+    for w in val_words:
+        val_words_by_w[int(w.meta["writer_int"])].append(w)
+    for ph in stitched_val:
+        wid_int = int(ph.writer_id.split("_")[1])
+        val_lines_by_w[wid_int].append(ph)
+
+    val_dir = VOL / "data" / "iam" / "stage3_1_val"
+    if val_dir.exists():
+        shutil.rmtree(val_dir)
+    val_dir.mkdir(parents=True)
+    for wid_int in sorted(surviving_val_w):
+        lines_of_w = sorted({w.meta["line_id"] for w in val_words_by_w[wid_int]})
+        rng.shuffle(lines_of_w)
+        # Hold out ~30% of lines as strict target lines (zero source-word/line overlap with ref prompts!)
+        n_tgt_lines = max(2, len(lines_of_w) // 3)
+        tgt_line_set = set(lines_of_w[:n_tgt_lines])
+        ref_ws = [w for w in val_words_by_w[wid_int] if w.meta["line_id"] not in tgt_line_set and len(w.text) >= 2]
+        tgt_ws = [w for w in val_words_by_w[wid_int] if w.meta["line_id"] in tgt_line_set and len(w.text) >= 2]
+        tgt_ls = [ph for ph in val_lines_by_w[wid_int] if ph.meta["line_id"] in tgt_line_set]
+        rng.shuffle(ref_ws)
+        rng.shuffle(tgt_ws)
+        rng.shuffle(tgt_ls)
+        if len(ref_ws) >= 25 and len(tgt_ws) >= 8:
+            val_manifest.append(
+                {
+                    "writer_id": wid_int,
+                    "ref_iam_idxs": [int(w.meta["iam_idx"]) for w in ref_ws[:50]],
+                    "ref_texts": [w.text for w in ref_ws[:50]],
+                    "tgt_word_idxs": [int(w.meta["iam_idx"]) for w in tgt_ws[:15]],
+                    "tgt_word_texts": [w.text for w in tgt_ws[:15]],
+                    "tgt_line_texts": [ph.text for ph in tgt_ls[:6]],
+                    "tgt_line_word_ids": [ph.meta["word_ids"] for ph in tgt_ls[:6]],
+                }
+            )
+    (val_dir / "iam_val_manifest.json").write_text(json.dumps(val_manifest, indent=2))
+    # Save filtered strokes lookup for IAM-val & quick visual audit of 12 stitched lines!
+    fig, axes = plt.subplots(12, 1, figsize=(10, 12))
+    sample_lines = rng.sample(stitched_train, min(12, len(stitched_train)))
+    for i, ph in enumerate(sample_lines):
+        im = render_neutral(ph.geometry, height=64, line_width=1.6, pad=6)
+        axes[i].imshow(im, cmap="gray")
+        axes[i].set_title(f"{ph.writer_id} | {ph.text!r}", fontsize=8.5, loc="left")
+        axes[i].axis("off")
+    plt.tight_layout()
+    buf = BytesIO()
+    fig.savefig(buf, format="png", dpi=130)
+    plt.close(fig)
+
+    summary = {
+        "counts": dict(counts),
+        "len_stats": {k: dict(v) for k, v in len_stats.items()},
+        "strict_2px_yield": round(counts["pass_strict_2px"] / max(1, counts["total"]), 4),
+        "deployable_geom_yield": round(counts["pass_geom"] / max(1, counts["total"]), 4),
+        "surviving_train_writers": len(surviving_train_w),
+        "surviving_val_writers": len(surviving_val_w),
+        "moved_cal_writers_to_train": moved_cal,
+        "train_words": len(train_words),
+        "train_stitched_lines": len(stitched_train),
+        "val_words": len(val_words),
+        "val_stitched_lines": len(stitched_val),
+        "val_manifest_writers": len(val_manifest),
+        "elapsed_s": round(time.perf_counter() - t0, 1),
+    }
+    (sdir / "cache_build_summary.json").write_text(json.dumps(summary, indent=2))
+    vol.commit()
+    print("IAM cache build complete:", json.dumps(summary, indent=2), flush=True)
+    return summary, buf.getvalue()
+
+
+@app.local_entrypoint()
+def main():
+    summary, png = build_iam_r2_cache.remote(n_shards=16, min_words_per_writer=20)
+    out = ROOT / "outputs" / "stage3_1"
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "cache_build_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    (out / "stitched_lines_preview.png").write_bytes(png)
+    print("Saved cache_build_summary.json and stitched_lines_preview.png")

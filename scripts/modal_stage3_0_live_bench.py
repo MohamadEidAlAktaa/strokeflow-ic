@@ -290,7 +290,8 @@ def prepare_iam_bench(n_writers: int = 30, targets_per_writer: int = 10) -> dict
     re_ed = sum(editdistance.eval(p, g) for p, g in zip(ref_preds, ref_gts))
     re_ch = sum(max(1, len(g)) for g in ref_gts)
     for rec, pred in zip(ref_records, ref_preds):
-        rec["trocr_text"] = pred if pred.strip() else rec["gt_text"]
+        rec["trocr_blank"] = not bool(pred.strip())
+        rec["trocr_text"] = pred.strip()
 
     from PIL import Image
     tgt_imgs = [Image.open(BytesIO(jpegs[r["idx"]])) for r in target_records]
