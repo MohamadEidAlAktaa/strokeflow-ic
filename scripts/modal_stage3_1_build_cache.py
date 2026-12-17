@@ -70,6 +70,33 @@ torch_image = (
 )
 
 
+_G_JPG_DIR = ""
+_G_VOCAB: set[str] = set()
+
+
+def _filter_worker_fork(row):
+    import numpy as _np
+    from PIL import Image as _Img
+    from handwriting.data.derender_filter import check_derender_quality as _chk
+
+    text = str(row["text"]).strip()
+    if not text or any(c not in _G_VOCAB for c in text):
+        return ("oov", len(text), row["idx"], None, False)
+    strokes = row["strokes"]
+    n_pts = sum(len(s) for s in strokes)
+    if n_pts == 0 or (n_pts >= 480 and n_pts / max(1, len(text)) > 50):
+        return ("stall", len(text), row["idx"], None, False)
+    arr = _np.asarray(_Img.open(Path(_G_JPG_DIR) / f"{row['idx']}.jpg").convert("RGB"))
+    pts_px = _np.vstack(
+        [_np.hstack([_np.asarray(s, _np.float32), _np.r_[_np.zeros(len(s) - 1), 1.0][:, None].astype(_np.float32)]) for s in strokes if s]
+    )
+    q = _chk(arr, pts_px, text, min_coverage=0.75, min_precision=0.90, length_ratio_bounds=(0.7, 1.5), max_strokes_per_char=3.0, radius_px=3.0)
+    strict_ok = q["coverage"] >= 0.85 and q["precision"] >= 0.85 and 0.8 <= q["length_ratio"] <= 1.4 and q["strokes_per_char"] <= 2.5
+    if not q["passed"]:
+        return ("geom", len(text), row["idx"], q["reasons"][0] if q["reasons"] else "geom", strict_ok)
+    return ("ok", len(text), row["idx"], None, strict_ok)
+
+
 @app.function(image=torch_image, gpu="L40S", cpu=8, memory=24576, volumes={"/vol": vol}, timeout=1800)
 def build_iam_r2_cache(n_shards: int = 16, min_words_per_writer: int = 20) -> tuple[dict, bytes]:
     from concurrent.futures import ProcessPoolExecutor
@@ -129,58 +156,48 @@ def build_iam_r2_cache(n_shards: int = 16, min_words_per_writer: int = 20) -> tu
     with zipfile.ZipFile(sdir / "words_jpegs.zip") as zf:
         zf.extractall(local_jpg)
 
-    # Load frozen BRUSH vocab & channel stats
+    # Load frozen BRUSH vocab & channel stats (keep HTR on CPU until after fork()!)
     saved_htr = torch.load("/vol/checkpoints/eval/htr.pt", map_location="cpu", weights_only=True)
     vocab = CharVocab(saved_htr["tokens"][2:])
     vocab_set = set(vocab.ids.keys())
-    htr = OnlineCTCHTR(vocab)
-    htr.load_state_dict(saved_htr["state_dict"])
-    htr.to("cuda").eval()
     brush_cache = CachedStrokeDataset("/vol/data/processed/cache/r2_abs")
     ref_stats = brush_cache.stats
     print(f"BRUSH r2_abs stats: w_bar={ref_stats.w_bar:.4f}, vocab={len(vocab_set)}", flush=True)
 
-    # 3. Filter: stall outlier + OOV check + geometry gate (both strict 2-px and nib-tolerant 3-px / cov>=0.75)
-    # Note: pilot showed visually perfect thick-nib IAM words (e.g. 'or', 'should') had cov=0.63-0.85 at 2px with prec=1.00!
+    # 3. Parallel geometry filtering across 8 CPUs (call _thin once per word; ~40s for 24.5k words!)
+    import multiprocessing as mp
+
+    global _G_JPG_DIR, _G_VOCAB
+    _G_JPG_DIR = str(local_jpg)
+    _G_VOCAB = vocab_set
     counts = defaultdict(int)
     len_stats = defaultdict(lambda: {"total": 0, "pass": 0})
     kept_words_by_writer = defaultdict(list)
+    t_filt = time.perf_counter()
+    with mp.get_context("fork").Pool(8) as pool:
+        outcomes = list(pool.imap(_filter_worker_fork, rows, chunksize=64))
+    print(f"Parallel geometry filtering finished in {time.perf_counter()-t_filt:.1f}s", flush=True)
 
-    for row in rows:
+    for row, (status, tlen, _, _, strict_ok) in zip(rows, outcomes):
         counts["total"] += 1
-        text = str(row["text"]).strip()
-        if not text or any(c not in vocab_set for c in text):
+        if status == "oov":
             counts["drop_oov_or_empty"] += 1
             continue
-        lbin = "len_le_4" if len(text) <= 4 else ("len_5_to_8" if len(text) <= 8 else "len_ge_9")
+        lbin = "len_le_4" if tlen <= 4 else ("len_5_to_8" if tlen <= 8 else "len_ge_9")
         len_stats[lbin]["total"] += 1
-        strokes = row["strokes"]
-        n_pts = sum(len(s) for s in strokes)
-        if n_pts == 0 or (n_pts >= 480 and n_pts / max(1, len(text)) > 50):
+        if status == "stall":
             counts["drop_stall_or_empty"] += 1
             continue
-
-        img_path = local_jpg / f"{row['idx']}.jpg"
-        arr = np.asarray(Image.open(img_path).convert("RGB"))
-        pts_px = np.vstack(
-            [np.hstack([np.asarray(s, np.float32), np.r_[np.zeros(len(s) - 1), 1.0][:, None].astype(np.float32)]) for s in strokes if s]
-        )
-        # Strict 2px count (audit telemetry)
-        q_strict = check_derender_quality(arr, pts_px, text, radius_px=2.0)
-        if q_strict["passed"]:
-            counts["pass_strict_2px"] += 1
-        # Deployable geometry gate accounting for thick IAM scans (radius=3.5px, cov>=0.75, prec>=0.90, lr in [0.7, 1.5], spc<=3.0)
-        q_tol = check_derender_quality(
-            arr, pts_px, text, min_coverage=0.75, min_precision=0.90, length_ratio_bounds=(0.7, 1.5), max_strokes_per_char=3.0, radius_px=3.5
-        )
-        if not q_tol["passed"]:
+        if strict_ok:
+            counts["pass_strict_3px"] += 1
+        if status == "geom":
             counts["drop_geom"] += 1
             continue
-
         wid_int = int(row["writer_id"])
         split = "val" if wid_int in val_set else "train"
         wid_str = f"iam_{wid_int:03d}"
-        samp = ink_strokes_to_sample(strokes, text, wid_str, f"iam_w_{row['idx']}", source="inksight_iam")
+        text = str(row["text"]).strip()
+        samp = ink_strokes_to_sample(row["strokes"], text, wid_str, f"iam_w_{row['idx']}", source="inksight_iam")
         if samp is None or len(samp.points) < 2:
             counts["drop_canon"] += 1
             continue
@@ -209,12 +226,15 @@ def build_iam_r2_cache(n_shards: int = 16, min_words_per_writer: int = 20) -> tu
         all_words.extend(ws)
     print(
         f"Filtered: {counts['pass_geom']}/{counts['total']} ({100*counts['pass_geom']/max(1,counts['total']):.1f}%) "
-        f"[strict 2px: {counts['pass_strict_2px']} ({100*counts['pass_strict_2px']/max(1,counts['total']):.1f}%)], "
+        f"[strict: {counts['pass_strict_3px']} ({100*counts['pass_strict_3px']/max(1,counts['total']):.1f}%)], "
         f"writers: {len(surviving_train_w)} train / {len(surviving_val_w)} val",
         flush=True,
     )
 
-    # 4. Run CTC Viterbi forced alignment on every surviving word (on GPU!)
+    # 4. Run CTC Viterbi forced alignment on every surviving word (init CUDA after fork!)
+    htr = OnlineCTCHTR(vocab)
+    htr.load_state_dict(saved_htr["state_dict"])
+    htr.to("cuda").eval()
     t_align = time.perf_counter()
     aligned_words = []
     aligned_ok = 0
@@ -326,7 +346,7 @@ def build_iam_r2_cache(n_shards: int = 16, min_words_per_writer: int = 20) -> tu
     summary = {
         "counts": dict(counts),
         "len_stats": {k: dict(v) for k, v in len_stats.items()},
-        "strict_2px_yield": round(counts["pass_strict_2px"] / max(1, counts["total"]), 4),
+        "strict_yield_at_3px": round(counts["pass_strict_3px"] / max(1, counts["total"]), 4),
         "deployable_geom_yield": round(counts["pass_geom"] / max(1, counts["total"]), 4),
         "surviving_train_writers": len(surviving_train_w),
         "surviving_val_writers": len(surviving_val_w),
