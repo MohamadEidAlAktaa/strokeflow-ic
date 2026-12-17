@@ -232,7 +232,7 @@ def main(
     skip_sync: bool = False,
     max_steps: int | None = None,
     max_targets_per_writer: int = 15,
-    split: Literal["val", "test"] | None = None,
+    split: str = "",
     exp_suffix: str = "",
     append_ledger: bool = True,
     init_checkpoint: str = "",
@@ -251,7 +251,7 @@ def main(
     if not configs.strip():
         raise ValueError("provide --configs or --sync-only")
     if (
-        split not in (None, "val", "test")
+        split not in ("", "val", "test")
         or max_targets_per_writer < 1
         or (max_steps is not None and max_steps < 1)
     ):
