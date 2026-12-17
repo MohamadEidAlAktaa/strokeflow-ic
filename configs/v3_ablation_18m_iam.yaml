@@ -1,0 +1,13 @@
+extends: v3_main_45m.yaml
+exp_id: v3_ablation_18m_iam
+model_args:
+  d: 384
+  depth: 8
+  heads: 6
+  max_ref_len: 1024
+  max_seq_len: 1536
+  text_encoder_layers: 2
+  word_boundary_embed: true
+max_steps: 40000
+save_every: 10000
+audit_every: 5000
