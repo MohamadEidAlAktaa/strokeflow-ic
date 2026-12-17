@@ -100,6 +100,8 @@ def eval_checkpoint_on_iam_val(
     lora_targets: list[str] = ["ref_kv", "proj"],
     n_writers_limit: int = 34,
     max_refs_override: int | None = None,
+    cfg_text: float = 2.0,
+    cfg_style: float = 2.5,
 ) -> tuple[dict, bytes]:
     from contextlib import nullcontext
     import editdistance
@@ -117,6 +119,7 @@ def eval_checkpoint_on_iam_val(
     from handwriting.eval.amr import estimate_amr_profile, format_iam_canvas, render_amr
     from handwriting.model.lora_tta import adapt_writer_lora
     from handwriting.model.retrieval import select_char_rag_refs
+    from handwriting.repr.abs_coords import decode_r2_abs
     import synthesize_from_sample as synth
 
     vol.reload()
@@ -132,7 +135,7 @@ def eval_checkpoint_on_iam_val(
     # Load model, TrOCR, HWD, and DiffusionPen MobileNetV2 writer encoder
     model, _ = synth.load_generator(Path(ckpt_path), "cuda")
     max_ref_len = getattr(model, "max_ref_len", 384)
-    sampling = dict(solver="euler", nfe=40, cfg_text=2.0, cfg_style=2.5, style_cfg_interval=None, decode_guardrails=False)
+    sampling = dict(solver="euler", nfe=40, cfg_text=cfg_text, cfg_style=cfg_style, style_cfg_interval=None, decode_guardrails=False)
     proc = TrOCRProcessor.from_pretrained("microsoft/trocr-base-handwritten")
     trocr = VisionEncoderDecoderModel.from_pretrained("microsoft/trocr-base-handwritten").to("cuda", dtype=torch.float16).eval()
     hwd_m = HWDScore(height=32)
@@ -154,33 +157,60 @@ def eval_checkpoint_on_iam_val(
         return F.normalize(torch.cat(out, dim=0), dim=-1)
 
     def trocr_cer(imgs, gts, bs=64, max_tok=24):
-        ed = ch = 0
+        ed = ch = ed_s = ch_s = 0
         for i in range(0, len(imgs), bs):
             ck = [im.convert("RGB") for im in imgs[i : i + bs]]
             px = proc(images=ck, return_tensors="pt").pixel_values.to("cuda", dtype=torch.float16)
             with torch.no_grad():
                 ids = trocr.generate(px, max_new_tokens=max_tok, num_beams=1, use_cache=True)
             for gt, pr in zip(gts[i : i + bs], proc.batch_decode(ids, skip_special_tokens=True)):
-                ed += editdistance.eval(pr.strip(), gt.strip())
-                ch += max(1, len(gt.strip()))
-        return ed / max(1, ch)
+                g, p = gt.strip(), pr.strip()
+                ed += editdistance.eval(p, g)
+                ch += max(1, len(g))
+                gs, ps = g.strip(" .,;:'\""), p.strip(" .,;:'\"")
+                ed_s += editdistance.eval(ps, gs)
+                ch_s += max(1, len(gs))
+        return ed / max(1, ch), ed_s / max(1, ch_s)
+
+    def se_embed(sample_list):
+        with torch.no_grad():
+            b = model.prompt([sample_list], ["a"])
+            s, _, _ = model.encode_prompt(b)
+            return F.normalize(s[0].float().cpu(), dim=-1)
 
     # Save real target words + compute disjoint real gallery centroids (using the remaining half of ref words? Use all 25+ real refs per writer)
     real_dir = Path("/tmp/iam_val_real")
     if real_dir.exists():
         shutil.rmtree(real_dir)
     real_dir.mkdir(parents=True)
+    real_line_dir = Path("/tmp/iam_val_real_lines")
+    if real_line_dir.exists():
+        shutil.rmtree(real_line_dir)
+    real_line_dir.mkdir(parents=True)
     writer_order = [row["writer_id"] for row in manifest]
     w_to_pos = {w: i for i, w in enumerate(writer_order)}
-    centroids = []
+    centroids, amr_centroids, se_centroids = [], [], []
     real_imgs_all, real_gts_all, real_wids_all = [], [], []
     real_line_imgs, real_line_gts = [], []
+    st_cache = iam_cache.stats
     for row in manifest:
         w = row["writer_id"]
+        wid_str = f"iam_{w:03d}"
         wdir = real_dir / f"w{w:04d}"
         wdir.mkdir(exist_ok=True)
-        ref_ims = [_tight_crop_horiz(train_data[i][0]) for i in row["ref_iam_idxs"]]
+        wldir = real_line_dir / f"w{w:04d}"
+        r_idxs_all = row["ref_iam_idxs"][:25]
+        ref_ims = [_tight_crop_horiz(train_data[i][0]) for i in r_idxs_all]
         centroids.append(F.normalize(dp_feats(ref_ims).mean(0), dim=-1))
+        r_cs = [cache_lookup[(wid_str, f"iam_w_{i}")] for i in r_idxs_all if (wid_str, f"iam_w_{i}") in cache_lookup]
+        p_all = estimate_amr_profile(ref_ims, target_height=64)
+        prof_all = replace(p_all, nib_width_px=max(1.0, p_all.nib_width_px * nib_scale), nib_rel_xheight=p_all.nib_rel_xheight * nib_scale)
+        ref_amr_ims = [
+            Image.fromarray(render_amr(decode_r2_abs(st_cache.normalize(cs.geom, cs.pen), len(cs.text), st_cache), prof_all, height=64, pad=2, supersample=4, seed=idx))
+            for idx, cs in enumerate(r_cs)
+        ]
+        amr_centroids.append(F.normalize(dp_feats(ref_amr_ims).mean(0), dim=-1))
+        se_centroids.append(se_embed(r_cs))
         for ti, gt in zip(row["tgt_word_idxs"][:max_words_per_writer], row["tgt_word_texts"][:max_words_per_writer]):
             im = _tight_crop_horiz(train_data[ti][0])
             im.save(wdir / f"t_{ti}.png")
@@ -188,7 +218,7 @@ def eval_checkpoint_on_iam_val(
             real_gts_all.append(gt)
             real_wids_all.append(w)
         # Stitch real target line images horizontally for real line CER comparison
-        for lt, wids in zip(row["tgt_line_texts"][:max_lines_per_writer], row["tgt_line_word_ids"][:max_lines_per_writer]):
+        for li, (lt, wids) in enumerate(zip(row["tgt_line_texts"][:max_lines_per_writer], row["tgt_line_word_ids"][:max_lines_per_writer])):
             crops = [_tight_crop_horiz(train_data[int(sid.split("_")[-1])][0]) for sid in wids]
             total_w = sum(c.width for c in crops) + 18 * max(0, len(crops) - 1)
             strip = Image.new("RGB", (max(8, total_w), 64), "white")
@@ -196,16 +226,21 @@ def eval_checkpoint_on_iam_val(
             for c in crops:
                 strip.paste(c, (x, 0))
                 x += c.width + 18
+            wldir.mkdir(exist_ok=True)
+            strip.save(wldir / f"l_{li}.png")
             real_line_imgs.append(strip)
             real_line_gts.append(lt)
     cent_mat = torch.stack(centroids, dim=0)
+    amr_cent_mat = torch.stack(amr_centroids, dim=0)
+    se_cent_mat = torch.stack(se_centroids, dim=0)
     real_ds = FolderDataset(str(real_dir))
-    real_word_cer = trocr_cer(real_imgs_all, real_gts_all, max_tok=24)
-    real_line_cer = trocr_cer(real_line_imgs, real_line_gts, max_tok=64) if real_line_imgs else 0.0
+    real_line_ds = FolderDataset(str(real_line_dir)) if real_line_imgs else None
+    real_word_cer, real_word_cer_s = trocr_cer(real_imgs_all, real_gts_all, max_tok=24)
+    real_line_cer, real_line_cer_s = trocr_cer(real_line_imgs, real_line_gts, max_tok=64) if real_line_imgs else (0.0, 0.0)
     r_feats = dp_feats(real_imgs_all)
     r_sims = r_feats @ cent_mat.T
     real_top1 = sum(int(r_sims[i].argmax()) == w_to_pos[w] for i, w in enumerate(real_wids_all)) / len(real_wids_all)
-    print(f"[{label}] Real IAM-val oracle: word_cer={real_word_cer:.4f}, line_cer={real_line_cer:.4f}, top1={real_top1:.4f}", flush=True)
+    print(f"[{label}] Real IAM-val oracle: word_cer={real_word_cer:.4f} (strip={real_word_cer_s:.4f}), line_cer={real_line_cer:.4f}, dp_top1={real_top1:.4f}", flush=True)
 
     # Also score independent HWD VGG-16 writer-ID centroids? (Add in Stage 3.3; here HWD + DP Top-1/Top-5 + TrOCR CER!)
     report = {
@@ -215,8 +250,11 @@ def eval_checkpoint_on_iam_val(
         "n_target_words": len(real_imgs_all),
         "n_target_lines": len(real_line_imgs),
         "real_word_cer": round(real_word_cer, 4),
+        "real_word_cer_strip": round(real_word_cer_s, 4),
         "real_line_cer": round(real_line_cer, 4),
+        "real_line_cer_strip": round(real_line_cer_s, 4),
         "real_word_top1": round(real_top1, 4),
+        "cfg": [cfg_text, cfg_style],
         "words": {},
         "lines": {},
     }
@@ -229,10 +267,12 @@ def eval_checkpoint_on_iam_val(
             t0 = time.perf_counter()
             torch.manual_seed(42)
             gen_dir = Path(f"/tmp/gen_{tag}")
-            if gen_dir.exists():
-                shutil.rmtree(gen_dir)
-            gen_dir.mkdir(parents=True)
-            g_imgs, g_gts, g_wids = [], [], []
+            gen_line_dir = Path(f"/tmp/gen_lines_{tag}")
+            for d in (gen_dir, gen_line_dir):
+                if d.exists():
+                    shutil.rmtree(d)
+                d.mkdir(parents=True)
+            g_imgs, g_gts, g_wids, g_se = [], [], [], []
             gl_imgs, gl_gts = [], []
             ref_counts = []
             for row in manifest:
@@ -262,6 +302,7 @@ def eval_checkpoint_on_iam_val(
                 )
                 wdir = gen_dir / f"w{w:04d}"
                 wdir.mkdir(exist_ok=True)
+                wldir = gen_line_dir / f"w{w:04d}"
                 if max_refs_override is not None:
                     max_refs = max_refs_override
                 elif max_ref_len >= 1024:
@@ -280,6 +321,7 @@ def eval_checkpoint_on_iam_val(
                         g_imgs.append(im)
                         g_gts.append(gt)
                         g_wids.append(w)
+                        g_se.append(se_embed([gs]))
                         if k in (5, 25) and not use_lora and wi_t == 0 and len(vis_words.get(k, [])) < 8:
                             vis_words.setdefault(k, []).append((w, gt, _tight_crop_horiz(train_data[ti][0]), im))
                     if k in (5, 25):
@@ -289,6 +331,8 @@ def eval_checkpoint_on_iam_val(
                             with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
                                 gs = model.sample_many(chosen, [lt], style_refs=pool, **sampling)[0]
                             im = Image.fromarray(render_amr(gs.geometry, prof, height=64, pad=4, supersample=4, seed=10000 + w * 100 + li))
+                            wldir.mkdir(exist_ok=True)
+                            im.save(wldir / f"l_{li}.png")
                             gl_imgs.append(im)
                             gl_gts.append(lt)
                             if k == 25 and not use_lora and li == 0 and len(vis_lines) < 4:
@@ -301,26 +345,55 @@ def eval_checkpoint_on_iam_val(
                                     xx += c.width + 18
                                 vis_lines.append((w, lt, strip, im))
             hwd_v = float(hwd_m(FolderDataset(str(gen_dir)), real_ds))
-            w_cer = trocr_cer(g_imgs, g_gts, max_tok=24)
+            w_cer, w_cer_s = trocr_cer(g_imgs, g_gts, max_tok=24)
             feats = dp_feats(g_imgs)
             sims = feats @ cent_mat.T
+            amr_sims = feats @ amr_cent_mat.T
+            se_mat = torch.stack(g_se, dim=0)
+            se_sims = se_mat @ se_cent_mat.T
             top1 = sum(int(sims[i].argmax()) == w_to_pos[w] for i, w in enumerate(g_wids)) / len(g_wids)
             top5 = sum(w_to_pos[w] in torch.argsort(sims[i], descending=True)[:5].tolist() for i, w in enumerate(g_wids)) / len(g_wids)
             cos = float(sum(float(sims[i, w_to_pos[w]]) for i, w in enumerate(g_wids)) / len(g_wids))
+            amr_top1 = sum(int(amr_sims[i].argmax()) == w_to_pos[w] for i, w in enumerate(g_wids)) / len(g_wids)
+            amr_cos = float(sum(float(amr_sims[i, w_to_pos[w]]) for i, w in enumerate(g_wids)) / len(g_wids))
+            se_top1 = sum(int(se_sims[i].argmax()) == w_to_pos[w] for i, w in enumerate(g_wids)) / len(g_wids)
+            # Writer-level pooled SE Top-1 across each writer's generated target words
+            w_hits = 0
+            for wi, w in enumerate(writer_order):
+                idxs_w = [i for i, gw in enumerate(g_wids) if gw == w]
+                if idxs_w:
+                    agg = F.normalize(se_mat[idxs_w].mean(0), dim=-1)
+                    if int((agg @ se_cent_mat.T).argmax()) == wi:
+                        w_hits += 1
+            se_w_top1 = w_hits / max(1, len(writer_order))
             report["words"][tag] = {
                 "hwd": round(hwd_v, 4),
                 "cer": round(w_cer, 4),
                 "delta_cer": round(w_cer - real_word_cer, 4),
+                "cer_strip": round(w_cer_s, 4),
+                "delta_cer_strip": round(w_cer_s - real_word_cer_s, 4),
                 "top1": round(top1, 4),
                 "top5": round(top5, 4),
                 "cos": round(cos, 4),
+                "dp_amr_top1": round(amr_top1, 4),
+                "dp_amr_cos": round(amr_cos, 4),
+                "se_top1": round(se_top1, 4),
+                "se_writer_top1": round(se_w_top1, 4),
                 "avg_refs_used": round(float(np.mean(ref_counts)), 2) if ref_counts else 0.0,
                 "elapsed_s": round(time.perf_counter() - t0, 1),
             }
             print(f"[{label}] WORDS {tag:8s}: {report['words'][tag]}", flush=True)
             if gl_imgs:
-                l_cer = trocr_cer(gl_imgs, gl_gts, max_tok=64)
-                report["lines"][tag] = {"cer": round(l_cer, 4), "delta_cer": round(l_cer - real_line_cer, 4), "n": len(gl_imgs)}
+                l_cer, l_cer_s = trocr_cer(gl_imgs, gl_gts, max_tok=64)
+                l_hwd = float(hwd_m(FolderDataset(str(gen_line_dir)), real_line_ds)) if real_line_ds is not None else 0.0
+                report["lines"][tag] = {
+                    "hwd": round(l_hwd, 4),
+                    "cer": round(l_cer, 4),
+                    "delta_cer": round(l_cer - real_line_cer, 4),
+                    "cer_strip": round(l_cer_s, 4),
+                    "delta_cer_strip": round(l_cer_s - real_line_cer_s, 4),
+                    "n": len(gl_imgs),
+                }
                 print(f"[{label}] LINES {tag:8s}: {report['lines'][tag]}", flush=True)
 
     # Preview grid: up to 8 distinct writers' words (Real | K=5 | K=25) + 4 distinct writers' lines (Real vs K=25, full width)
@@ -368,6 +441,9 @@ def main(
     lora_lr: float = 5e-4,
     lora_anchor: float = 0.5,
     lora_targets: str = "ref_kv,proj",
+    cfg_text: float = 2.0,
+    cfg_style: float = 2.5,
+    n_writers: int = 34,
 ):
     k_list = [int(x) for x in ks.split(",") if x.strip()]
     l_ks = [int(x) for x in lora_ks.split(",") if x.strip()] if run_lora else []
@@ -385,6 +461,9 @@ def main(
                 lora_lr=lora_lr,
                 lora_anchor=lora_anchor,
                 lora_targets=l_targets,
+                cfg_text=cfg_text,
+                cfg_style=cfg_style,
+                n_writers_limit=n_writers,
             ),
         )
     ]
