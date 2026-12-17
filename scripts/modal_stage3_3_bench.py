@@ -112,7 +112,7 @@ def _load_common_scorers():
     from feature_extractor import ImageEncoder
 
     hwd_m = HWDScore(height=32)
-    hwd_m.backbone.to("cuda").eval()
+    hwd_m.backbone.model.to("cuda").eval()
     bfid_m = BFIDScore(height=32)
     proc = TrOCRProcessor.from_pretrained("microsoft/trocr-base-handwritten")
     trocr = VisionEncoderDecoderModel.from_pretrained("microsoft/trocr-base-handwritten").to("cuda", dtype=torch.float16).eval()
@@ -157,12 +157,8 @@ def _hwd_features(imgs, hwd_m):
             # Ensure minimum width for VGG-16 5x maxpool (32 px)
             if x.shape[-1] < 32:
                 x = torch.nn.functional.pad(x, (0, 32 - x.shape[-1]), value=1.0)
-            feat = hwd_m.backbone(x)
-            if isinstance(feat, (tuple, list)):
-                feat = feat[0]
-            if feat.ndim > 2:
-                feat = feat.mean(dim=tuple(range(2, feat.ndim)))
-            out.append(feat[0].float().cpu())
+            feat = hwd_m.backbone.model(x)  # (1, T_patches, 512)
+            out.append(feat[0].mean(dim=0).float().cpu())
     return torch.stack(out, dim=0)
 
 
