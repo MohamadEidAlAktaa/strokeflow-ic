@@ -1413,7 +1413,7 @@ def analyze_and_plot(
     for sfn in sorted(lines_boot):
         if sfn in ("reference", "emuru", "diffusionpen", "vatrpp", "onedm"):
             continue
-        if not sfn.startswith(champ_label) or "neutral" in sfn:
+        if not sfn.startswith(champ_label):
             continue
         for bm_name in ("emuru", "diffusionpen", "vatrpp", "onedm"):
             lines_deltas[f"{sfn}__vs__{bm_name}"] = {
@@ -1439,10 +1439,13 @@ def analyze_and_plot(
         ("dp_raw_mean", "DiffusionPen (raw mean)", "#ff9896", ":", "s"),
         ("dp_norm_rescaled", "DiffusionPen (norm-rescaled)", "#ff7f0e", "-.", "^"),
         ("emuru", "Emuru (1024px strip, eff. K≤6.0)", "#9467bd", "--", "d"),
-        (f"{champ_label}_icl_neutral", "StrokeFlow-IC v3 ICL (neutral)", "#7f7f7f", ":", "v"),
-        (f"{champ_label}_icl_amr072", "StrokeFlow-IC v3 ICL (AMR)", "#1f77b4", "-", "o"),
-        (f"{champ_label}_lora_amr072", "StrokeFlow-IC v3 + Anchored LoRA (AMR)", "#2ca02c", "-", "s"),
+        (f"{champ_label}_icl_neutral", "StrokeFlow-IC v3-90M ICL (neutral)", "#7f7f7f", ":", "v"),
+        (f"{champ_label}_icl_amr072", "StrokeFlow-IC v3-90M ICL (AMR)", "#1f77b4", "-", "o"),
+        (f"{champ_label}_lora_amr072", "StrokeFlow-IC v3-90M + LoRA (AMR)", "#2ca02c", "-", "s"),
     ]
+    for extra_lbl in sf_labels:
+        if extra_lbl != champ_label:
+            curve_specs.insert(4, (f"{extra_lbl}_icl_amr072", "StrokeFlow-IC v3-45M -CVL (AMR)", "#17becf", "-.", "P"))
     # Panel A: Official HWD (3-seed mean ± std)
     ax = axes[0, 0]
     for v, lbl, col, ls, mk in curve_specs:
@@ -1664,10 +1667,11 @@ def analyze_and_plot(
 
         # Figure 4: Official aimagelab/HWD iam_lines visual grid (4 distinct writers)
         lsamp_dir = fdir / "samples" / f"{champ_label}_lines"
-        d_tag = f"lines__{champ_label}_icl_direct_amr072__k50__s42"
-        wc_tag = f"lines__{champ_label}_icl_wordcomp_amr072__k50__s42"
-        if (lsamp_dir / d_tag).exists() and (lsamp_dir / wc_tag).exists():
-            stems = sorted(p.stem for p in (lsamp_dir / d_tag).glob("*.png"))[:4]
+        dn_tag = f"lines__{champ_label}_icl_direct_neutral__k50__s42"
+        wca_tag = f"lines__{champ_label}_icl_wordcomp_amr072__k50__s42"
+        wcn_tag = f"lines__{champ_label}_icl_wordcomp_neutral__k50__s42"
+        if (lsamp_dir / dn_tag).exists() and (lsamp_dir / wca_tag).exists() and (lsamp_dir / wcn_tag).exists():
+            stems = sorted(p.stem for p in (lsamp_dir / wcn_tag).glob("*.png"))[:4]
             it_map = {it["stem"]: it for it in selected_lines}
             zips = {m: zipfile.ZipFile(ldir / f"iam_lines__{m}.zip") for m in ("reference", "emuru", "diffusionpen", "vatrpp", "onedm")}
             zsets = {m: set(zf.namelist()) for m, zf in zips.items()}
@@ -1678,10 +1682,18 @@ def analyze_and_plot(
                     zk = next(n for n in zsets[m] if Path(n).stem == it["stem"] and n.endswith(".png"))
                 return Image.open(BytesIO(zips[m].read(zk))).convert("RGB")
 
-            row_labels = ["Real (IAM)", "Emuru (pub. ZIP)*", "DiffusionPen (pub.)*", "VATr++ (pub.)*", "SF-IC v3 (direct)", "SF-IC v3 (word-comp)"]
+            row_labels = [
+                "Real (IAM)",
+                "Emuru (pub. ZIP)*",
+                "DiffusionPen (pub.)*",
+                "VATr++ (pub.)*",
+                "SF-IC v3 (direct, neutral)",
+                "SF-IC v3 (word-comp, AMR)",
+                "SF-IC v3 (word-comp, neutral)",
+            ]
             n_r = len(row_labels)
             if stems:
-                fig, axes = plt.subplots(len(stems) * n_r, 1, figsize=(13.5, 0.58 * len(stems) * n_r), squeeze=False)
+                fig, axes = plt.subplots(len(stems) * n_r, 1, figsize=(13.5, 0.56 * len(stems) * n_r), squeeze=False)
                 axes_flat = axes[:, 0]
                 for si, st in enumerate(stems):
                     it = it_map[st]
@@ -1690,8 +1702,9 @@ def analyze_and_plot(
                         get_z_img("emuru", it),
                         get_z_img("diffusionpen", it),
                         get_z_img("vatrpp", it),
-                        Image.open(lsamp_dir / d_tag / f"{st}.png").convert("RGB"),
-                        Image.open(lsamp_dir / wc_tag / f"{st}.png").convert("RGB"),
+                        Image.open(lsamp_dir / dn_tag / f"{st}.png").convert("RGB"),
+                        Image.open(lsamp_dir / wca_tag / f"{st}.png").convert("RGB"),
+                        Image.open(lsamp_dir / wcn_tag / f"{st}.png").convert("RGB"),
                     ]
                     for ri, (rl, im) in enumerate(zip(row_labels, l_ims)):
                         ax = axes_flat[si * n_r + ri]
