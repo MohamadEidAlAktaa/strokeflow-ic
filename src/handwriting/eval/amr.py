@@ -16,12 +16,13 @@ class AMRProfile:
     """Reference statistics measured in pixels at the profile height."""
 
     nib_width_px: float = 2.4
+    nib_rel_xheight: float = 0.0
     velocity_beta: float = 0.3
     ink_mean: float = 45.0
     ink_std: float = 22.0
     bg_mean: float = 248.0
     bg_std: float = 4.0
-    edge_psf_sigma: float = 0.7
+    edge_psf_sigma: float = 0.45
     ink_rgb: tuple[int, int, int] = (45, 45, 45)
     bg_rgb: tuple[int, int, int] = (248, 248, 248)
     height: int = 64
@@ -73,7 +74,7 @@ def estimate_amr_profile(
     if target_height < 1:
         raise ValueError("target_height must be positive")
 
-    widths, sigmas = [], []
+    widths, rel_widths, sigmas = [], [], []
     inks, papers, ink_colors, paper_colors = [], [], [], []
     for image in ref_images:
         rgb, gray = _reference_image(image, target_height)
@@ -90,11 +91,22 @@ def estimate_amr_profile(
         distance = ndi.distance_transform_edt(ink)
         skeleton = _thin(ink) > 0
         radii = distance[skeleton] if skeleton.any() else np.array([distance.max()])
+        word_w = 2 * np.median(radii)
         widths.append(2 * radii)
+        ys = np.nonzero(skeleton)[0] if skeleton.any() else np.nonzero(ink)[0]
+        xh = float(np.percentile(ys, 85) - np.percentile(ys, 15))
+        if xh >= 6.0:
+            rel_widths.append(word_w / xh)
         sigmas.append(_edge_sigma(gray, ink, contrast))
-        inks.append(gray[ink])
+        # Sample core ink pixels (darkest half / skeleton) to avoid anti-aliased fringe washout.
+        ink_vals = gray[ink]
+        core_cut = np.percentile(ink_vals, 35)
+        core_mask = ink & (gray <= core_cut)
+        if not core_mask.any():
+            core_mask = ink
+        inks.append(gray[core_mask])
         papers.append(gray[paper])
-        ink_colors.append(rgb[ink])
+        ink_colors.append(rgb[core_mask])
         paper_colors.append(rgb[paper])
 
     if not widths:
@@ -105,6 +117,7 @@ def estimate_amr_profile(
         height=target_height,
         velocity_beta=velocity_beta,
         nib_width_px=float(np.clip(np.median(np.concatenate(widths)), 1, 8)),
+        nib_rel_xheight=float(np.clip(np.median(rel_widths), 0.04, 0.35)) if rel_widths else 0.0,
         ink_mean=float(np.clip(ink_values.mean(), 0, 210)),
         ink_std=float(np.clip(ink_values.std(), 0, 60)),
         bg_mean=float(np.clip(bg_values.mean(), 180, 255)),
@@ -139,6 +152,11 @@ def render_amr(
     paths, width, _ = _layout(points, height, pad)
     rng = np.random.default_rng(seed)
     w0 = profile.nib_width_px * (height / profile.height)
+    if profile.nib_rel_xheight > 0 and paths:
+        all_y = np.concatenate([p[:, 1] for p in paths if len(p)])
+        xh = float(np.percentile(all_y, 85) - np.percentile(all_y, 15))
+        if xh >= 6.0 * (height / 64.0):
+            w0 = float(np.clip(profile.nib_rel_xheight * xh, 1.0, 12.0))
     image = Image.new("RGB", (width * supersample, height * supersample), profile.bg_rgb)
     draw = ImageDraw.Draw(image)
     for path in paths:
@@ -157,8 +175,10 @@ def render_amr(
                 draw.line([tuple(coords[i - 1]), (x, y)], fill=fill, width=max(1, round(diameter)))
 
     arr = np.asarray(image.resize((width, height), Image.Resampling.LANCZOS), dtype=float)
-    sigma = profile.edge_psf_sigma
-    arr = ndi.gaussian_filter(arr, sigma=(sigma, sigma, 0))
+    # Subtract the implicit ~0.45 px blur of supersampled Lanczos downsampling.
+    sigma = float(np.sqrt(max(0.0, profile.edge_psf_sigma**2 - (0.45 if supersample > 1 else 0.0) ** 2)))
+    if sigma > 0.05:
+        arr = ndi.gaussian_filter(arr, sigma=(sigma, sigma, 0))
     arr += rng.normal(0, profile.bg_std, arr.shape)
     return np.clip(arr, 0, 255).astype(np.uint8)
 
