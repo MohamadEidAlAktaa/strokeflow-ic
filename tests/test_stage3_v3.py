@@ -413,17 +413,14 @@ def test_modal_paths_and_dynamic_head(monkeypatch):
     def starmap(jobs, **kwargs):
         return [worker(*job) for job in jobs]
 
-    def with_options(*, gpu):
-        assert gpu == "A100"
-        return SimpleNamespace(starmap=starmap)
-
     monkeypatch.setattr(modal_runner, "subprocess", SimpleNamespace(run=fake_train))
-    remote = SimpleNamespace(starmap=starmap, with_options=with_options)
+    remote = SimpleNamespace(starmap=starmap)
     monkeypatch.setattr(modal_runner, "run_experiment_remote", remote)
     args = dict(configs="configs/v3_main_45m.yaml", skip_sync=True, append_ledger=False)
     modal_runner.main(**args)
     snapshot = Path("outputs/v3_main_45m/config.yaml")
     assert yaml.safe_load(snapshot.read_text())["save_every"] == 5000
+    monkeypatch.setattr(modal_runner, "MODAL_GPU", "A100")
     modal_runner.main(**args, resume=True, save_every=123, gpu="A100")
     cfg = yaml.safe_load(snapshot.read_text())
     assert cfg["save_every"] == 123 and cfg["resume_checkpoint"] == "auto"

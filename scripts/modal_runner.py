@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 import subprocess
 import sys
 import threading
@@ -87,9 +88,12 @@ def sync_data():
     print(f"Uploaded {len(pending)} new input files.")
 
 
+MODAL_GPU = os.environ.get("MODAL_GPU", "L40S")
+
+
 @app.function(
     image=image,
-    gpu="L40S",
+    gpu=MODAL_GPU,
     volumes={"/vol": vol},
     timeout=43200,
     min_containers=0,
@@ -377,10 +381,9 @@ def main(
         sync_data()
 
     results, failures = {}, []
-    worker = run_experiment_remote
-    if gpu != "L40S":
-        worker = worker.with_options(gpu=gpu)
-    responses = worker.starmap(jobs, return_exceptions=True)
+    if gpu != MODAL_GPU:
+        raise ValueError(f"Set MODAL_GPU={gpu} in the environment to launch on {gpu} (loaded with {MODAL_GPU})")
+    responses = run_experiment_remote.starmap(jobs, return_exceptions=True)
     for job, response in zip(jobs, responses, strict=True):
         requested = job[1]
         try:
