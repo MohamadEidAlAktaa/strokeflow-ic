@@ -94,6 +94,8 @@ MODAL_GPU = os.environ.get("MODAL_GPU", "L40S")
 @app.function(
     image=image,
     gpu=MODAL_GPU,
+    cpu=4,
+    memory=16384,
     volumes={"/vol": vol},
     timeout=43200,
     min_containers=0,

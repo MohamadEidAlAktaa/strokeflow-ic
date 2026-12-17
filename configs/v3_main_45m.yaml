@@ -13,11 +13,11 @@ model_args:
   boundary_jitter: 0.08
 max_steps: 40000
 batch_size: 64
-micro_batch_size: 32
+micro_batch_size: 64
 lr: 0.0003
 warmup_steps: 1000
 ema_decay: 0.999
-pretrain_synthetic_steps: 2000
+pretrain_synthetic_steps: 0
 train_k_min: 1
 train_k_max: 15
 derender_noise_prob: 0.25
