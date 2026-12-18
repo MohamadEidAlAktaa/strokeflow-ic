@@ -1,7 +1,7 @@
 # Stage 3.3 Champion Lock & Pre-Registered Evaluation Protocol
 
-**Lock commit:** `df06b04` (committed 2026-12-17 prior to launching any Stage 3.3 `fresh49`, official `iam_lines`, or BRUSH 20-writer Test run).  
-**Selection policy:** Every checkpoint, guidance scale, reference cap, rendering scale, and LoRA hyperparameter below was chosen **strictly on held-out IAM-val (`34` unseen writers, `338` words, `125` lines; oracle word CER `24.58%`, stripped `18.52%`, line CER `12.87%`, stripped `12.39%`), IAM-train (`nib_scale`), and BRUSH-val (`n=225`, `15` writers, `K=5`)** before inspecting any test output.
+**Lock provenance:** `configs/v3_90m_test_final.yaml` was committed at `df06b04` prior to launching Stage 3.3 StrokeFlow-IC runs; this written rationale was committed at `f9e0a8e` (with post-audit factual corrections applied below). Stage 3.3 baselines/ceilings predated `df06b04`; neutral-renderer paired line bootstrap deltas were subsequently added at `c833cc9`.  
+**Selection policy:** Every checkpoint, guidance scale, reference cap, rendering scale, and LoRA hyperparameter below was chosen **strictly on held-out IAM-val (`34` unseen writers from the `35`-writer validation manifest, `338` words, `125` lines; oracle word CER `24.58%`, stripped `18.52%`, line CER `12.87%`, stripped `12.39%`), IAM-train (`nib_scale`), and BRUSH-val (`n=225`, `15` writers, `K=5`)** before inspecting any `StrokeFlow-IC` Stage 3.3 test output.
 
 ## 1. Locked Champion Checkpoint
 
@@ -9,7 +9,7 @@
 - **Checkpoint:** `/vol/runs/v3_large_90m_cvl/checkpoints/v3_large_90m_cvl/model_step_042500.pt` (EMA weights, step `42,500 / 50,000` — the exact final step before `finetune_only_primary_frac=0.15` dropped CVL)
 - **Architecture:** `StrokeFlow-IC v3-Large`, `87,960,654` parameters (`d=640`, `depth=16`, `heads=10`, `style_width=320`, `style_dim=160`, `text_encoder_layers=3`, `word_boundary_embed=true`, `static_reference=true`, `max_ref_len=1024`, `max_seq_len=1536`, `train_k ∈ [1, 20]`, `lr=2.5e-4`, `batch_size=64`)
 - **Training corpus:** `702` real human writers (`135` BRUSH + `288` TrOCR-filtered IAM-train + `279` TrOCR-filtered EN-only CVL-train; `corpus_weights=[2.2, 1.2, 0.7]`, `pretrain_synthetic_steps=0`, `derender_noise_prob=0.25`) — `125.3k params/writer`.
-- **Implementation caveat:** Because `pretrain_synthetic_steps=0` in all `v3` configs, `run_experiment.py` leaves `classifier=None` and invokes `model.loss(batch)` without `step`, so the ArcFace additive angular margin remained `0` (pure cosine softmax) identically across every `v3` run.
+- **Implementation note (ArcFace & checkpointing):** The real-writer ArcFace classifier (`scripts/run_experiment.py:684–690, 776–779`; `style_encoder.py:62–75`) **was enabled** across all `v3` runs (`num_train_writers=702`, configured angular margin `0.25`, `500`-step warmup); only synthetic pretraining (`pretrain_synthetic_steps=0`) was disabled. Resumed training runs passed `--save-every 2500` (overriding the YAML default `5000`), which saved step `42,500`.
 
 ## 2. Locked Hyperparameters
 
@@ -61,7 +61,7 @@
 ## 4. Planned Confirmatory Stage 3.3 Runs
 
 1. **`sf_v3_90m_42k5` on `fresh49` words (`49` writers × `10` words = `490` targets):** `K ∈ {1, 5, 15, 25, 50}`, seeds `{42, 100, 2026}`, ICL (`K=1..50`) + LoRA (`K=5..50`), both `amr072` and `neutral`, scored alongside cached `DiffusionPen` (all 4 variants), `Emuru`, `real_raw`, `real_ink_amr072`, and `real_ink_neutral`.
-2. **`sf_v3_90m_42k5` on official `aimagelab/HWD` `iam_lines` (`355` strictly ref+gallery-disjoint lines across `49` writers):** `K ∈ {5, 15, 50}`, seeds `{42, 100, 2026}`, ICL (`direct` + `wordcomp`), both `amr072` and `neutral`, using exact patch-weighted `writer_hwd_patch` matching `HWDScore`. (Published baseline ZIPs compared with explicit uncontrolled-reference-budget caveat.)
+2. **`sf_v3_90m_42k5` on official `aimagelab/HWD` `iam_lines` (`355` reference/gallery line-ID-disjoint lines across `49` writers):** `K ∈ {5, 15}` (seed `42`) and `K = 50` (seeds `{42, 100, 2026}` — `multi_seed_k = 50`), ICL (`direct` + `wordcomp`), both `amr072` and `neutral`, using exact patch-weighted `writer_hwd_patch` matching `HWDScore`. (Published baseline ZIPs compared with explicit uncontrolled-reference-budget caveat.)
 3. **`v3_90m_test_final` on frozen BRUSH 20-writer Test (`configs/v3_90m_test_final.yaml`):** `K ∈ {1, 3, 5, 10, 25}`, `max_targets_per_writer=15`, ICL + LoRA vs Phase 2 `champ_v2_test_final`.
 4. **`sf_v3_45m_iam_40k` `-CVL / -scale` test-set ablation on `fresh49` words:** `K ∈ {1, 5, 15, 25, 50}`, seeds `{42, 100, 2026}`, ICL-only, identical `cfg=(1.5, 2.5)`, `max_refs=15`, `nib_scale=0.72`.
 5. **Statistical analysis (`--mode analyze`):** `1,000×` paired writer-level bootstrap 95% CIs (reporting observed point estimates and `boot_frac_lt_0`, not calibrated p-values), explicit separation of official `HWDScore` (patch-pooled) vs `writer_hwd_img_proxy` (equal-image-mean) on words, exact `writer_hwd_patch` on lines, and `473/490` `matched_subset` accounting for `17` InkSight-stalled ceiling targets.
