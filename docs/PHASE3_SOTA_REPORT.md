@@ -75,7 +75,7 @@ Built on Phase 2's chord-frame absolute stroke representation (`r2_abs`, `w_bar 
 
 All statistics below are verified directly against `outputs/stage3_3/stage3_3_analysis.json`, `sf_v3_90m_42k5_words_summary.json` (`54` entries), `sf_v3_45m_iam_40k_words_summary.json` (`30` entries), `diffusionpen_summary.json`, and `emuru_summary.json`. Bootstrap intervals are **unadjusted 95% writer-cluster percentile bootstrap CIs** (`1,000` resamples over `49` writers, fixed 49-way galleries, fixed seeds `{42, 100, 2026}`, character-weighted CER).
 
-![fresh49 Unseen IAM-Test Scaling Curves](../outputs/stage3_3/fig_p3_k_scaling_curves.png)
+![fresh49 Unseen IAM-Test Scaling Curves](figures/fig_p3_k_scaling_curves.png)
 
 *Figure 1 note:* Panel (a) shows official `HWDScore` 3-seed `mean ± std`; Panels (b–d) show pooled observed point estimates with 95% writer-cluster bootstrap CIs.
 
@@ -140,9 +140,9 @@ Excluding the `17/490` targets where `InkSight` stalled on the ceiling leaves CE
 
 ### 4.4 Qualitative Visual Audit (`fresh49` Words & `K = 1 → 50` Progression)
 
-![fresh49 Word Comparison Grid](../outputs/stage3_3/fig_p3_fresh49_words.png)
+![fresh49 Word Comparison Grid](figures/fig_p3_fresh49_words.png)
 
-![K=1 to 50 Scaling Progression](../outputs/stage3_3/fig_p3_k_progression.png)
+![K=1 to 50 Scaling Progression](figures/fig_p3_k_progression.png)
 
 Visual inspection confirms zero visible error tiles and illustrates the error modes: `Emuru` collapses into repeating squiggles (`w3 'corner'`, `w15 'number'`) or truncated glyphs (`w4 'Senior'`); `DiffusionPen` defaults toward generic style and garbles harder cursive (`w6 'successful'`, `w15 'number'`); `StrokeFlow-IC v3` transfers each writer's slant, loop geometry, and nib weight (e.g., bold diagonal `w11 'a'`, loose cursive `w3 'corner'`, tall condensed `w15 'number'`), visibly sharpening between `K=1` and `K=15..50`. Remaining stroke-level artifacts are also visible (`w13 'but'` reads close to `bul`, `w25 'bit'` has an elongated `t` crossbar). *Note:* `DP` and `Emuru` showcase tiles were regenerated under the same `K=50` protocol using separate random-draw sequences.
 
@@ -152,7 +152,7 @@ Visual inspection confirms zero visible error tiles and illustrates the error mo
 
 On the `355` reference/gallery line-ID-disjoint lines across `49` unseen writers, exact patch-weighted `writer_hwd_patch` agrees with official `HWDScore` to four decimal places across every single-seed run and 11 of 12 aggregates (`direct_neutral K=50` official `2.2692` vs. patch aggregate `2.2691`, `0.0001` rounding difference).
 
-![Official iam_lines Visual Comparison](../outputs/stage3_3/fig_p3_iam_lines.png)
+![Official iam_lines Visual Comparison](figures/fig_p3_iam_lines.png)
 
 ### 5.1 Complete Line-Level Table (All 12 `StrokeFlow-IC` Aggregates + Published SOTA ZIPs)
 
@@ -200,7 +200,7 @@ The two IAM benchmarks exhibit opposite renderer preferences (`neutral` lowers `
 
 Evaluated on the frozen 20-writer BRUSH test split (`Euler 40 NFE`, `cfg = (2.0, 2.5)`, `qkv,proj` Anchored LoRA `r=8, 100 steps, lr=1.5e-4, anchor=0.5`, `max_ref_len = 1024`, `max_targets_per_writer = 15`, `n = 300` queries). Phase 2 `champ_v2_test_final` evaluated `400` queries (`20` targets/writer — `v3` uses the first `15` of `v2`'s `20` targets per writer), `200` un-anchored LoRA steps (`lr = 1e-3`), and `max_ref_len = 384`, so cross-version comparisons are unmatched aggregates. For reference, the frozen online HTR model's own real-stroke error (`checkpoints/eval/metrics.json`) is `5.46%` on BRUSH test (`n = 800`) and `5.44%` on BRUSH val (`n = 600`), also on unmatched query sets.
 
-![BRUSH 20-Writer Test Comparison](../outputs/stage3_3/fig_p3_brush_test.png)
+![BRUSH 20-Writer Test Comparison](figures/fig_p3_brush_test.png)
 
 | $K$ | Mode | `v2` CER ↓ (`n=400`) | **`v3-Large` CER ↓ (`n=300`, 95% CI)** | `v2` Unseen-Char CER | **`v3` Unseen-Char CER** | `v2` Top-1 ↑ | **`v3` Top-1 ↑** | `v2` Cos ↑ | **`v3` Cos ↑** | **`v3` Slant ↓** |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -215,7 +215,7 @@ Evaluated on the frozen 20-writer BRUSH test split (`Euler 40 NFE`, `cfg = (2.0,
 | `25` | ICL | `13.24%` | **`4.42% [2.85, 6.87]`** | `23.96%` | **`10.84%`** | `38.50%` | **`53.00%`** | `0.3780` | **`0.4363`** | `3.57°` |
 | `25` | LoRA | `14.84%` | **`4.44% [2.75, 7.02]`** | `25.44%` | **`9.24%`** | **`59.50%`** | `56.67%` | `0.4424` | **`0.4537`** | `3.53°` |
 
-![BRUSH Test Audit Grid](../outputs/v3_90m_test_final/audit_grid.png)
+![BRUSH Test Audit Grid](figures/fig_p3_brush_audit_grid.png)
 
 *Observations:* Across the 10 arms, `v3-Large` achieves `2.71×` to `3.70×` lower overall CER than `v2` (`3.21×` at headline `K=5` LoRA, reaching the real-stroke HTR floor) and raises 0-shot ICL Top-1 by `+10.25` to `+20.83 pp` and cosine by `+0.0557` to `+0.0963`. At `K = 10..25`, `v2`'s stronger un-anchored LoRA (`200` steps, `lr = 1e-3`) achieved slightly higher Top-1 (`59.50%` vs. `56.67%` at `K=25`) at the cost of `+1.60 pp` CER drift, whereas `v3`'s anchored LoRA preserved CER (`4.42% → 4.44%`) and maintained higher cosine (`0.4537` vs. `0.4424`) and lower slant error (`3.53°` vs. `3.63°`). *Unseen-character note:* `cer_unseen` counts character positions whose characters do not appear in the writer's reference pool; at `K = 25`, support drops to only `249` characters (`v3`) and `338` characters (`v2`), limiting interpretation of the `K = 25` uptick.
 
@@ -223,7 +223,7 @@ Evaluated on the frozen 20-writer BRUSH test split (`Euler 40 NFE`, `cfg = (2.0,
 
 ## 7. Stage 3.2 Ablations & Observational Stability Analysis
 
-![Stage 3.2 Scaling, Stability, and Ablations](../outputs/stage3_3/fig_p3_ablations.png)
+![Stage 3.2 Scaling, Stability, and Ablations](figures/fig_p3_ablations.png)
 
 | Run (`configs/*.yaml`) | Params (`p/w`) | Writers | Checkpoint (Criterion) | IAM-Val `K=25` HWD ↓ | IAM-Val Word CER (strip) ↓ | IAM-Val Line CER ↓ | IAM-Val `dp_amr` / `se_w` ↑ | BRUSH-Val CER / Top-1 (`n=225, cfg 2.0, 2.5`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -265,7 +265,7 @@ The table below reconstructs GPU-hours from recorded local JSON timers and Modal
 
 - **Local verification:** All `228` unit tests pass (`.venv/bin/pytest -q`). The bit-exact EMA-only inference export (`model_step_042500_ema.pt`) is archived on Modal and CRC-verified locally at `checkpoints/champion_v3/model.pt` (`351,945,269` bytes, `SHA-256: 31d8de018ca5ce53690ed6bc038145e3b1a712b6075bf8e0b17128a6068d5963`). End-to-end local inference via `scripts/synthesize_from_sample.py` (`--device cpu`, `16 s`, zero adaptation) on the GoodNotes PDF sample (`outputs/e2e_demo/writer162_goodnotes.pdf`) ran cleanly (output saved to `outputs/e2e_demo/v3_champ_pdf_writer162/comparison.png`). *Pipeline note:* `synthesize_from_sample.py` uses direct PDF/photo ingestion and un-anchored LoRA options, which differ from the `InkSight + TrOCR` IAM benchmark pipeline.
 
-![End-to-End GoodNotes PDF Inference (v3-Large, 0-shot ICL, CPU)](../outputs/e2e_demo/v3_champ_pdf_writer162/comparison.png)
+![End-to-End GoodNotes PDF Inference (v3-Large, 0-shot ICL, CPU)](figures/fig_p3_e2e_goodnotes_v3.png)
 
 - **Key Limitations & Caveats:**
   1. **Renderer dependence of word HWD & inconclusive proxy CIs vs. `DiffusionPen`:** Word-level official HWD superiority over `DiffusionPen` requires `AMR` (`nib_scale = 0.72` calibrated on IAM-train); neutral rendering loses to `DP` on HWD while retaining a strong writer-ID advantage. All 24 `SF-IC (AMR)` vs. `DP` paired `writer_hwd_img_proxy` and raw-CER CIs cross zero; patch-pooled word HWD bootstrap could not be computed because scored baseline word images were not cached.

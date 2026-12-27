@@ -1,8 +1,29 @@
-# Handwriting
+# StrokeFlow-IC: Sample-Efficient Stroke-Based Handwriting Generation
 
-Task 01 provides canonical stroke data, synthetic writers, reference augmentation
-and two geometric representations. The research brief and architecture are in
-[docs](docs/).
+**StrokeFlow-IC (`v3-Large`, 88.0M EMA)** is a stroke-based handwriting style transfer and generation model built on chord-frame absolute cubic Bézier stroke trajectories (`r2_abs`), joint pen-state flow matching (`joint_fm`), character/ligature-coverage in-context retrieval (`char-RAG ICL`), a factorized global style encoder (`FactorizedStyleEncoder`), and optional anchored test-time writer LoRA (`adapt_writer_lora`).
+
+Trained on `702` real writers across BRUSH, InkSight-derendered IAM-train, and InkSight-derendered CVL-train (`60,169` cached samples), it generates resolution-independent vector handwriting directly from a small sample of a writer's real notes (native GoodNotes/stylus PDF paths or offline photos).
+
+- **Full peer-reviewed Phase 3 report:** [docs/PHASE3_SOTA_REPORT.md](docs/PHASE3_SOTA_REPORT.md)
+- **Reproducibility manifest & exact CLI commands:** [docs/STAGE3_REPRODUCIBILITY.md](docs/STAGE3_REPRODUCIBILITY.md)
+- **Independent adversarial reviews:** [Fable](docs/STAGE3_FINAL_PEER_REVIEW_FABLE.md) · [Codex](docs/STAGE3_FINAL_PEER_REVIEW_CODEX.md)
+- **Architecture & experiment ledger:** [docs/](docs/) · [experiments/ledger.jsonl](experiments/ledger.jsonl)
+
+![fresh49 Unseen IAM-Test Scaling Curves](docs/figures/fig_p3_k_scaling_curves.png)
+
+## Headline Results (`StrokeFlow-IC v3-Large`, Step 42.5k EMA)
+
+| Benchmark | Metric | `StrokeFlow-IC v3-Large` | Key Baselines |
+| :--- | :--- | :--- | :--- |
+| **Official `aimagelab/HWD` `iam_lines`** (`355` unseen lines, `49` writers, `K=50` neutral word-comp, 3 seeds) | Official HWD ↓ / BFID ↓ / TrOCR CER ↓ | **`1.8331 ± 0.0047`** / **`32.24`** / **`11.54%`** (`0` blanks, `0` splits) | `Emuru` `1.9654 / 33.34 / 21.54%` · `DiffusionPen` `2.3491 / 33.42 / 13.61%` · `VATr++` `2.4941 / 62.96 / 6.68%` · `One-DM` `2.9281 / 58.21 / 24.40%` |
+| **Controlled `fresh49` unseen IAM-test words** (`49` writers × `10` words, image-only refs, `K=50`, 3 seeds) | Official HWD ↓ (AMR-0.72) / `HWD VGG-16` 49-way Writer Top-1 ↑ (1-w / 10-w pooled) | **`1.8384 ± 0.0236`** ICL (`1.8332` LoRA) / **`25.51%`** / **`45.58%`** | `DiffusionPen native5` `1.9629` / `5.31%` / `5.44%` · `Emuru` `2.1947` / `23.88%` / `34.69%` |
+| **Frozen BRUSH 20-writer online-stroke test** (`K=5` LoRA, `n=300`) | OnlineHTR CER ↓ / Writer Top-1 ↑ | **`4.42%`** `[2.99%, 6.40%]` / **`54.67%`** | Real-stroke HTR test floor: `5.46%` CER |
+
+*(Note: on `fresh49` words, the official HWD margin over `DiffusionPen` requires Appearance-Matched Rendering (`AMR-0.72`) and equal-image proxy HWD bootstrap CIs cross zero, whereas `HWD VGG-16` writer-ID dominance over `DiffusionPen` holds under both AMR and neutral rendering. See [docs/PHASE3_SOTA_REPORT.md](docs/PHASE3_SOTA_REPORT.md) for all paired writer-cluster bootstrap CIs and caveats.)*
+
+![Official iam_lines Visual Comparison](docs/figures/fig_p3_iam_lines.png)
+
+---
 
 ## Run locally
 
